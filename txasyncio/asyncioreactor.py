@@ -37,6 +37,7 @@ from twisted.internet.address import IPv4Address, IPv6Address
 from twisted.internet.base import (  # type: ignore[attr-defined]
     BlockingResolver,
     DelayedCall,
+    _ComplexResolverSimplifier,
     _SimpleResolverComplexifier,
     _ThreePhaseEvent,
 )
@@ -45,6 +46,8 @@ from twisted.internet.interfaces import (
     IHostnameResolver,
     IReactorCore,
     IReactorFDSet,
+    IReactorPluggableNameResolver,
+    IReactorPluggableResolver,
     IReactorThreads,
     IReactorTime,
     IReadDescriptor,
@@ -135,6 +138,8 @@ def _address_from_sockaddr(
     IReactorFDSet,
     IReactorTime,
     IReactorThreads,
+    IReactorPluggableNameResolver,
+    IReactorPluggableResolver,
 )
 class AsyncioReactor:
     """An asyncio-based reactor implementing the core Twisted interfaces."""
@@ -561,19 +566,21 @@ class AsyncioReactor:
             self._threadpool = None
 
     # ------------------------------------------------------------------
-    # IReactorPluggableNameResolver (stubs for compatibility)
+    # IReactorPluggableNameResolver
     # ------------------------------------------------------------------
 
     def installNameResolver(self, resolver: IHostnameResolver) -> IHostnameResolver:
         old = self._nameResolver
         self._nameResolver = resolver
+        self.resolver = _ComplexResolverSimplifier(resolver)
         return old
 
     # ------------------------------------------------------------------
-    # IReactorPluggableResolver (stubs for compatibility)
+    # IReactorPluggableResolver
     # ------------------------------------------------------------------
 
     def installResolver(self, resolver: IResolverSimple) -> IResolverSimple:
         old = self.resolver
         self.resolver = resolver
+        self._nameResolver = _SimpleResolverComplexifier(resolver)
         return old

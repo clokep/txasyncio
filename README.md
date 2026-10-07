@@ -15,8 +15,8 @@ Twisted-compatible interface.
 | IReactorDaemonize | ❌ Not supported | `beforeDaemonize`/`afterDaemonize` not applicable |
 | IReactorFDSet | ⚠️ Stub | Interface declared for trial compatibility; methods raise `NotImplementedError` |
 | IReactorMulticast | ❌ Not implemented | |
-| IReactorPluggableNameResolver | ❌ Not implemented | |
-| IReactorPluggableResolver | ❌ Not implemented | |
+| IReactorPluggableNameResolver | ⚠️ Partial | The name resolver is unused by asyncio |
+| IReactorPluggableResolver | ⚠️ Partial | The name resolver is unused by asyncio |
 | IReactorProcess | ❌ Not implemented | |
 | IReactorSocket | ❌ Not implemented | |
 | IReactorSSL | ❌ Not implemented | |
