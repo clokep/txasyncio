@@ -1,4 +1,4 @@
-"""Tests for IReactorCore, IReactorFDSet, and signal handling."""
+"""Tests for IReactorCore, IReactorFDSet, IReactorThreads, and signal handling."""
 
 import asyncio
 import os
@@ -11,6 +11,7 @@ from twisted.internet import defer
 from twisted.internet.interfaces import (
     IReactorCore,
     IReactorFDSet,
+    IReactorThreads,
     IReadDescriptor,
     IWriteDescriptor,
 )
@@ -49,7 +50,8 @@ class TestInterfaceCompliance:
     def test_provides_ifdset(self, reactor: AsyncioReactor) -> None:
         assert IReactorFDSet.providedBy(reactor)
 
-    # test_provides_ithreads goes in the Threads commit
+    def test_provides_ithreads(self, reactor: AsyncioReactor) -> None:
+        assert IReactorThreads.providedBy(reactor)
 
 
 class TestReactorFDSet:
@@ -137,6 +139,50 @@ class TestReactorCore:
         reactor.callLater(0, lambda: called.append(True))
         reactor.iterate(delay=0.01)
         assert called == [True]
+
+
+class TestReactorThreads:
+    def test_getThreadPool(self, reactor: AsyncioReactor) -> None:
+        tp = reactor.getThreadPool()
+        assert tp is not None
+        assert tp is reactor.getThreadPool()
+
+    def test_callFromThread(self, reactor: AsyncioReactor) -> None:
+        results: list[str] = []
+
+        def callback() -> None:
+            results.append("called")
+            reactor.crash()
+
+        reactor.callWhenRunning(lambda: reactor.callFromThread(callback))
+        reactor.run(installSignalHandlers=False)
+        assert results == ["called"]
+
+    def test_suggestThreadPoolSize(self, reactor: AsyncioReactor) -> None:
+        reactor.suggestThreadPoolSize(5)
+        tp = reactor.getThreadPool()
+        assert tp is not None
+
+    def test_threadpool_not_started_until_reactor_runs(
+        self, reactor: AsyncioReactor
+    ) -> None:
+        # The threadpool must not spawn worker threads until the reactor
+        # actually runs.  Starting it eagerly leaks non-daemon threads that
+        # block interpreter shutdown (and thus `pytest`) once tests finish.
+        tp = reactor.getThreadPool()
+        assert tp.started is False
+        assert tp.threads == []
+
+    def test_threadpool_starts_when_reactor_runs(self, reactor: AsyncioReactor) -> None:
+        results: list[bool] = []
+
+        def check() -> None:
+            results.append(reactor.getThreadPool().started)
+            reactor.crash()
+
+        reactor.callWhenRunning(check)
+        reactor.run(installSignalHandlers=False)
+        assert results == [True]
 
 
 class TestSignalHandling:
@@ -256,15 +302,13 @@ class TestDeferredBridge:
         assert run_count == 2
 
 
-# --- Timer/Lifecycle tests ---
-
-
 class TestReactorTimerLifecycle:
     """Tests for the asyncio-backed reactor's timer handling and lifecycle.
 
     Each test gets its own reactor and event loop.
     """
 
+    # How long to wait for the reactor to stop before deciding it never will.
     STOP_TIMEOUT_SECONDS = 10.0
 
     def setup_method(self) -> None:
@@ -306,6 +350,7 @@ class TestReactorTimerLifecycle:
         watchdog_thread = threading.Thread(target=watchdog, daemon=True)
         thread.start()
         watchdog_thread.start()
+        # Note: we don't join watchdog_thread here to avoid test pollution
 
         return thread
 
@@ -377,6 +422,7 @@ class TestReactorTimerLifecycle:
 
         sigterm = threading.Timer(0.1, os.kill, args=(os.getpid(), signal.SIGTERM))
         sigterm.start()
+        # Note: we don't cancel sigterm to avoid test pollution
 
         try:
             # Installs the SIGINT and SIGTERM handlers, so this exercises the

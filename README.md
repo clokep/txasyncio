@@ -21,7 +21,7 @@ Twisted-compatible interface.
 | IReactorSocket | ❌ Not implemented | |
 | IReactorSSL | ❌ Not implemented | |
 | IReactorTCP | ❌ Not implemented | |
-| IReactorThreads | ❌ Not implemented | |
+| IReactorThreads | ✅ Full | Via ThreadPool (`callInThread`/`callFromThread`) |
 | IReactorTime | ✅ Full | |
 | IReactorUDP | ❌ Not implemented | |
 | IReactorUNIX | ❌ Not implemented | |

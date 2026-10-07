@@ -171,7 +171,7 @@ class AsyncioReactor:
         # A single asyncio timer, armed for the earliest pending delayed call.
         self._timer_handle: asyncio.TimerHandle | None = None
 
-        # IReactorThreads (stub for now)
+        # IReactorThreads
         self._threadpool: ThreadPool | None = None
 
         # IReactorPluggableNameResolver / IReactorPluggableResolver
@@ -521,18 +521,22 @@ class AsyncioReactor:
         return defer.Deferred.fromCoroutine(_resolve())
 
     # ------------------------------------------------------------------
-    # IReactorThreads (stubs for IReactorPluggableNameResolver compatibility)
+    # IReactorThreads
     # ------------------------------------------------------------------
 
     def getThreadPool(self) -> ThreadPool:
         if self._threadpool is None:
             self._threadpool = ThreadPool()
-            self._threadpool.start()
+            # Start the pool lazily, only once the reactor actually runs
+            # (mirrors twisted.internet.base.ReactorBase._initThreadPool).
+            # Starting it eagerly spawns non-daemon worker threads that are
+            # never stopped (and block interpreter shutdown) for reactors
+            # that are created but never run.
+            self.callWhenRunning(self._threadpool.start)
         return self._threadpool
 
     def suggestThreadPoolSize(self, size: int) -> None:
-        pool = self.getThreadPool()
-        pool.adjustPoolsize(maxthreads=size)
+        self.getThreadPool().adjustPoolsize(maxthreads=size)
 
     def callFromThread(
         self, callable: Callable[..., Any], *args: object, **kwargs: object
@@ -543,9 +547,10 @@ class AsyncioReactor:
     def callInThread(
         self, callable: Callable[..., Any], *args: object, **kwargs: object
     ) -> None:
-        pool = self.getThreadPool()
-        pool.callInThread(callable, *args, **kwargs)
+        self.getThreadPool().callInThread(callable, *args, **kwargs)
 
+    # threadpool and _stopThreadPool are not declared in IReactorThreads, but trial
+    # assumes they exist, see twisted/trial/util.py.
     @property
     def threadpool(self) -> ThreadPool | None:
         return self._threadpool

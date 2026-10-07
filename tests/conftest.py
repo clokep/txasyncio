@@ -16,5 +16,10 @@ def loop() -> Generator[asyncio.AbstractEventLoop, None, None]:
 
 
 @pytest.fixture
-def reactor(loop: asyncio.AbstractEventLoop) -> AsyncioReactor:
-    return AsyncioReactor(loop)
+def reactor(loop: asyncio.AbstractEventLoop) -> Generator[AsyncioReactor, None, None]:
+    reactor = AsyncioReactor(loop)
+    yield reactor
+    # Stop the threadpool this reactor created (if any), so a leaked pool
+    # cannot keep the process alive after the session ends.  Safe to call
+    # on a reactor that never ran: the pool is simply never started.
+    reactor._stopThreadPool()
