@@ -1,0 +1,574 @@
+"""
+txasyncio reactor - asyncio-compatible Twisted reactor.
+
+A single reactor class implementing IReactorCore, IReactorTime, and
+IReactorFDSet, bridging Twisted's protocol/transport model with asyncio's
+native event loop.
+
+Usage::
+
+    from txasyncio.reactor.asyncioreactor import AsyncioReactor
+    import asyncio
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    reactor = AsyncioReactor()
+
+    # Start the reactor
+    reactor.run()
+
+    # ... use reactor here ...
+    reactor.stop()
+"""
+
+import asyncio
+import functools
+import signal
+import threading
+from collections.abc import Callable, Coroutine, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from heapq import heapify, heappop, heappush
+from types import FrameType
+from typing import Any, TypeVar
+
+from twisted.internet import abstract, defer
+from twisted.internet._resolver import GAIResolver
+from twisted.internet.address import IPv4Address, IPv6Address
+from twisted.internet.base import (  # type: ignore[attr-defined]
+    BlockingResolver,
+    DelayedCall,
+    _SimpleResolverComplexifier,
+    _ThreePhaseEvent,
+)
+from twisted.internet.defer import Deferred
+from twisted.internet.interfaces import (
+    IHostnameResolver,
+    IReactorCore,
+    IReactorFDSet,
+    IReactorThreads,
+    IReactorTime,
+    IReadDescriptor,
+    IResolverSimple,
+    IWriteDescriptor,
+)
+from twisted.python.runtime import seconds as runtimeSeconds
+from twisted.python.threadpool import ThreadPool
+from zope.interface import implementer
+
+T = TypeVar("T")
+
+
+# ---------------------------------------------------------------------------
+# Async-to-Sync helper
+# ---------------------------------------------------------------------------
+
+
+def run_coroutine_sync(
+    coroutine: Coroutine[Any, Any, T],
+    timeout: float = 30,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> T:
+    """
+    Run the given coroutine synchronously.
+
+    From https://stackoverflow.com/a/78911765
+
+    If *loop* is provided and no loop is currently running, the coroutine is
+    run on that loop (prevents cross-loop issues on Python 3.14+).
+    When the loop IS running, the coroutine is scheduled on it via
+    ``run_coroutine_threadsafe``.
+    """
+
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        if loop is not None:
+            return loop.run_until_complete(coroutine)
+        return asyncio.run(coroutine)
+
+    if loop is not None and loop is current_loop and current_loop.is_running():
+        return asyncio.run_coroutine_threadsafe(coroutine, current_loop).result(
+            timeout=timeout
+        )
+
+    if threading.current_thread() is threading.main_thread():
+        if not current_loop.is_running():
+            return current_loop.run_until_complete(coroutine)
+        else:
+            with ThreadPoolExecutor() as pool:
+                future = pool.submit(run_in_new_loop, coroutine)
+                return future.result(timeout=timeout)
+    else:
+        return asyncio.run_coroutine_threadsafe(coroutine, current_loop).result()
+
+
+def run_in_new_loop(coroutine: Coroutine[Any, Any, T]) -> T:
+    new_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(new_loop)
+    try:
+        return new_loop.run_until_complete(coroutine)
+    finally:
+        new_loop.close()
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _address_from_sockaddr(
+    sockaddr: tuple[str, int] | tuple[str, int, int, int],
+) -> IPv4Address | IPv6Address:
+    """Convert a socket address tuple into a Twisted address."""
+    if len(sockaddr) == 2:
+        return IPv4Address("TCP", *sockaddr)
+    return IPv6Address("TCP", *sockaddr)
+
+
+# ---------------------------------------------------------------------------
+# Reactor
+# ---------------------------------------------------------------------------
+
+
+@implementer(
+    IReactorCore,
+    IReactorFDSet,
+    IReactorTime,
+    IReactorThreads,
+)
+class AsyncioReactor:
+    """An asyncio-based reactor implementing the core Twisted interfaces."""
+
+    _stopped = True
+
+    # IReactorPluggableResolver
+    resolver: IResolverSimple = BlockingResolver()
+
+    # IReactorPluggableNameResolver
+    _nameResolver: IHostnameResolver
+
+    def __init__(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        self._loop = loop or asyncio.new_event_loop()
+
+        # IReactorCore
+        self.running = False
+        self._started = False
+        self._justStopped = False
+        self._startedBefore = False
+
+        # System events
+        self._eventTriggers: dict[str, _ThreePhaseEvent] = {}
+
+        # Register core lifecycle triggers (mirrors ReactorBase.__init__)
+        self.addSystemEventTrigger("during", "startup", self._reallyStartRunning)
+        self.addSystemEventTrigger("during", "shutdown", self.crash)
+
+        # IReactorTime – delayed call management
+        self._pendingTimedCalls: list[DelayedCall] = []
+        self._newTimedCalls: list[DelayedCall] = []
+        self._cancellations = 0
+
+        # A single asyncio timer, armed for the earliest pending delayed call.
+        self._timer_handle: asyncio.TimerHandle | None = None
+
+        # IReactorThreads (stub for now)
+        self._threadpool: ThreadPool | None = None
+
+        # IReactorPluggableNameResolver / IReactorPluggableResolver
+        self._nameResolver = _SimpleResolverComplexifier(self.resolver)
+        self.installNameResolver(GAIResolver(self, self.getThreadPool))
+
+        # Signal handling
+        self._saved_signals: dict[int, Any] = {}
+        self._installSignalHandlers = False
+
+    @property
+    def nameResolver(self) -> IHostnameResolver:
+        return self._nameResolver
+
+    @nameResolver.setter
+    def nameResolver(self, value: IHostnameResolver) -> None:
+        self._nameResolver = value
+
+    # ------------------------------------------------------------------
+    # IReactorFDSet
+    # ------------------------------------------------------------------
+
+    # AsyncioReactor does not support low-level FD monitoring directly.
+    # All I/O goes through asyncio's high-level APIs (create_connection,
+    # create_server, etc.).  These stubs satisfy the interface contract
+    # for trial and other code that queries IReactorFDSet but should
+    # never be called with actual reader/writer objects.
+
+    def addReader(self, reader: IReadDescriptor) -> None:
+        raise NotImplementedError(
+            "AsyncioReactor does not support addReader/addWriter; "
+            "use connectTCP/listenTCP etc."
+        )
+
+    def addWriter(self, writer: IWriteDescriptor) -> None:
+        raise NotImplementedError(
+            "AsyncioReactor does not support addReader/addWriter; "
+            "use connectTCP/listenTCP etc."
+        )
+
+    def removeReader(self, reader: IReadDescriptor) -> None:
+        raise NotImplementedError(
+            "AsyncioReactor does not support removeReader/removeWriter; "
+            "use connectTCP/listenTCP etc."
+        )
+
+    def removeWriter(self, writer: IWriteDescriptor) -> None:
+        raise NotImplementedError(
+            "AsyncioReactor does not support removeReader/removeWriter; "
+            "use connectTCP/listenTCP etc."
+        )
+
+    def removeAll(self) -> list[IReadDescriptor | IWriteDescriptor]:
+        return []
+
+    def getReaders(self) -> list[IReadDescriptor]:
+        raise NotImplementedError(
+            "AsyncioReactor does not support getReaders/getWriters"
+        )
+
+    def getWriters(self) -> list[IWriteDescriptor]:
+        raise NotImplementedError(
+            "AsyncioReactor does not support getReaders/getWriters"
+        )
+
+    # ------------------------------------------------------------------
+    # IReactorTime
+    # ------------------------------------------------------------------
+
+    seconds = staticmethod(runtimeSeconds)
+
+    def callLater(
+        self,
+        delay: float,
+        callable: Callable[..., Any],
+        *args: object,
+        **kwargs: object,
+    ) -> DelayedCall:
+        assert delay >= 0, f"delay ({delay}) must be >= 0"
+        delayed_call = DelayedCall(
+            self.seconds() + delay,
+            callable,
+            args,
+            kwargs,
+            self._cancelCallLater,
+            self._moveCallLaterSooner,
+            seconds=self.seconds,
+        )
+        self._newTimedCalls.append(delayed_call)
+        self._rearm_timer()
+        return delayed_call
+
+    def getDelayedCalls(self) -> list[DelayedCall]:
+        return [
+            x
+            for x in (self._pendingTimedCalls + self._newTimedCalls)
+            if not x.cancelled
+        ]
+
+    def _cancelCallLater(self, delayedCall: DelayedCall) -> None:
+        self._cancellations += 1
+        self._rearm_timer()
+
+    def _moveCallLaterSooner(self, delayedCall: DelayedCall) -> None:
+        heap = self._pendingTimedCalls
+        try:
+            pos = heap.index(delayedCall)
+            elt = heap[pos]
+            while pos != 0:
+                parent = (pos - 1) // 2
+                if heap[parent] <= elt:
+                    break
+                heap[pos] = heap[parent]
+                pos = parent
+            heap[pos] = elt
+        except ValueError:
+            pass
+        self._rearm_timer()
+
+    def _insertNewDelayedCalls(self) -> None:
+        if not self._newTimedCalls:
+            return
+        for call in self._newTimedCalls:
+            if call.cancelled:
+                self._cancellations -= 1
+            else:
+                call.activate_delay()
+                heappush(self._pendingTimedCalls, call)
+        self._newTimedCalls = []
+
+    def _earliest_pending_call(self) -> DelayedCall | None:
+        """The next delayed call to run, or None if nothing is scheduled.
+
+        Cancelled calls are discarded as they reach the head of the heap, so
+        that they never hold up the call behind them.
+        """
+        while self._pendingTimedCalls and self._pendingTimedCalls[0].cancelled:
+            heappop(self._pendingTimedCalls)
+            self._cancellations -= 1
+        if not self._pendingTimedCalls:
+            return None
+        return self._pendingTimedCalls[0]
+
+    def _rearm_timer(self) -> None:
+        """Point the event loop at the earliest pending delayed call.
+
+        Callable from any thread. `loop.call_at` is not thread-safe, so when we
+        are not on the event loop the work is queued onto it instead.
+        """
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+
+        if running is self._loop:
+            self._reschedule_timer()
+        else:
+            self._loop.call_soon_threadsafe(self._reschedule_timer)
+
+    def _reschedule_timer(self) -> None:
+        """Arm a single asyncio timer for the earliest pending delayed call.
+
+        Must run on the event loop thread. There is no timer to arm when
+        nothing is scheduled, so an idle reactor does no work at all.
+        """
+        self._insertNewDelayedCalls()
+
+        if self._timer_handle is not None:
+            self._timer_handle.cancel()
+            self._timer_handle = None
+
+        call = self._earliest_pending_call()
+        if call is None:
+            return
+
+        # `DelayedCall` tracks deadlines in wall-clock time, but `loop.call_at`
+        # is monotonic, so convert the remaining delay into loop time.
+        when = max(0.0, call.time - self.seconds())
+        self._timer_handle = self._loop.call_at(
+            self._loop.time() + when, self._run_due_calls
+        )
+
+    def _run_due_calls(self) -> None:
+        """Run the calls that are due, then re-arm for whatever is next."""
+        self._timer_handle = None
+        self.runUntilCurrent()
+
+        if self._stopped:
+            # `runUntilCurrent` fired the shutdown triggers, and `crash` has
+            # already stopped the event loop.
+            return
+
+        self._reschedule_timer()
+
+    # ------------------------------------------------------------------
+    # IReactorCore
+    # ------------------------------------------------------------------
+
+    def run(self, installSignalHandlers: bool = True) -> None:
+        self._started = True
+        self._stopped = False
+        self._installSignalHandlers = installSignalHandlers
+        asyncio.set_event_loop(self._loop)
+
+        if installSignalHandlers:
+            self._signals_install()
+
+        self.fireSystemEvent("startup")
+
+        self._reschedule_timer()
+
+        try:
+            self._loop.run_forever()
+        finally:
+            self._signals_uninstall()
+
+    def _signals_install(self) -> None:
+        signals_to_handle = [signal.SIGINT, signal.SIGTERM]
+        for sig in signals_to_handle:
+            self._saved_signals[sig] = signal.getsignal(sig)
+            signal.signal(sig, self._signal_shutdown)
+
+    def _signals_uninstall(self) -> None:
+        for sig, handler in self._saved_signals.items():
+            signal.signal(sig, handler)
+        self._saved_signals.clear()
+
+    def _signal_shutdown(self, signum: int, frame: FrameType | None) -> None:
+        self.callFromThread(self.stop)
+
+    def stop(self) -> None:
+        if self._stopped:
+            return  # Already stopping/stopped
+        self._stopped = True
+        self._justStopped = True
+        self._startedBefore = True
+        # The event loop may be sitting in a `select` waiting for the next
+        # delayed call, so a Twisted delayed call alone would not be noticed
+        # until then. Queue directly onto the loop instead: that drains the
+        # due calls, runs the shutdown triggers, and lets `crash` stop
+        # `run_forever`.
+        self._loop.call_soon_threadsafe(self._run_due_calls)
+
+    def crash(self) -> None:
+        self._started = False
+        self.running = False
+        self.addSystemEventTrigger("during", "startup", self._reallyStartRunning)
+        if self._threadpool is not None:
+            self._threadpool.stop()
+            self._threadpool = None
+        self._loop.stop()
+
+    def iterate(self, delay: float = 0.0) -> None:
+        self.runUntilCurrent()
+        self._reschedule_timer()
+        self._loop.run_until_complete(asyncio.sleep(delay))
+
+    def runUntilCurrent(self) -> None:
+        self._insertNewDelayedCalls()
+
+        now = self.seconds()
+        while self._pendingTimedCalls and self._pendingTimedCalls[0].time <= now:
+            call = heappop(self._pendingTimedCalls)
+            if call.cancelled:
+                self._cancellations -= 1
+                continue
+            if call.delayed_time > 0.0:
+                call.activate_delay()
+                heappush(self._pendingTimedCalls, call)
+                continue
+            call.called = 1
+            call.func(*call.args, **call.kw)
+
+        if (
+            self._cancellations > 50
+            and self._cancellations > len(self._pendingTimedCalls) >> 1
+        ):
+            self._cancellations = 0
+            self._pendingTimedCalls = [
+                x for x in self._pendingTimedCalls if not x.cancelled
+            ]
+            heapify(self._pendingTimedCalls)
+
+        if self._justStopped:
+            self._justStopped = False
+            self.fireSystemEvent("shutdown")
+
+    def timeout(self) -> float | None:
+        call = self._earliest_pending_call()
+        if call is None:
+            return None
+        delay = call.time - self.seconds()
+        return max(0, min(2147483, delay))
+
+    def fireSystemEvent(self, eventType: str) -> None:
+        event = self._eventTriggers.get(eventType)
+        if event is not None:
+            event.fireEvent()
+
+    def addSystemEventTrigger(
+        self,
+        phase: str,
+        eventType: str,
+        callable: Callable[..., Any],
+        *args: object,
+        **kwargs: object,
+    ) -> Any:
+        if eventType not in self._eventTriggers:
+            self._eventTriggers[eventType] = _ThreePhaseEvent()
+        return (
+            eventType,
+            self._eventTriggers[eventType].addTrigger(phase, callable, *args, **kwargs),
+        )
+
+    def removeSystemEventTrigger(self, triggerID: Any) -> None:
+        eventType, handle = triggerID
+        self._eventTriggers[eventType].removeTrigger(handle)
+
+    def callWhenRunning(
+        self, callable: Callable[..., Any], *args: object, **kwargs: object
+    ) -> Any | None:
+        if self.running:
+            callable(*args, **kwargs)
+            return None
+        return self.addSystemEventTrigger("after", "startup", callable, *args, **kwargs)
+
+    def _reallyStartRunning(self) -> None:
+        self.running = True
+
+    def resolve(
+        self, name: str, timeout: Sequence[int] = (1, 3, 11, 45)
+    ) -> Deferred[str]:
+        if not name:
+            return defer.succeed("0.0.0.0")
+        if abstract.isIPAddress(name) or abstract.isIPv6Address(name):
+            return defer.succeed(name)
+
+        if self.resolver is not None:
+            return self.resolver.getHostByName(name, timeout)
+
+        async def _resolve() -> str:
+            results = await self._loop.getaddrinfo(name, None)
+            if results:
+                return str(results[0][4][0])
+            return name
+
+        return defer.Deferred.fromCoroutine(_resolve())
+
+    # ------------------------------------------------------------------
+    # IReactorThreads (stubs for IReactorPluggableNameResolver compatibility)
+    # ------------------------------------------------------------------
+
+    def getThreadPool(self) -> ThreadPool:
+        if self._threadpool is None:
+            self._threadpool = ThreadPool()
+            self._threadpool.start()
+        return self._threadpool
+
+    def suggestThreadPoolSize(self, size: int) -> None:
+        pool = self.getThreadPool()
+        pool.adjustPoolsize(maxthreads=size)
+
+    def callFromThread(
+        self, callable: Callable[..., Any], *args: object, **kwargs: object
+    ) -> None:
+        partial = functools.partial(callable, *args, **kwargs)
+        self._loop.call_soon_threadsafe(partial)
+
+    def callInThread(
+        self, callable: Callable[..., Any], *args: object, **kwargs: object
+    ) -> None:
+        pool = self.getThreadPool()
+        pool.callInThread(callable, *args, **kwargs)
+
+    @property
+    def threadpool(self) -> ThreadPool | None:
+        return self._threadpool
+
+    def _stopThreadPool(self) -> None:
+        if self._threadpool is not None:
+            self._threadpool.stop()
+            self._threadpool = None
+
+    # ------------------------------------------------------------------
+    # IReactorPluggableNameResolver (stubs for compatibility)
+    # ------------------------------------------------------------------
+
+    def installNameResolver(self, resolver: IHostnameResolver) -> IHostnameResolver:
+        old = self._nameResolver
+        self._nameResolver = resolver
+        return old
+
+    # ------------------------------------------------------------------
+    # IReactorPluggableResolver (stubs for compatibility)
+    # ------------------------------------------------------------------
+
+    def installResolver(self, resolver: IResolverSimple) -> IResolverSimple:
+        old = self.resolver
+        self.resolver = resolver
+        return old

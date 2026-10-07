@@ -11,9 +11,9 @@ Twisted-compatible interface.
 
 | Interface | Status | Details                                       |
 |-----------|--------|-----------------------------------------------|
-| IReactorCore | ❌ Not supported | |
+| IReactorCore | ✅ Full | |
 | IReactorDaemonize | ❌ Not supported | `beforeDaemonize`/`afterDaemonize` not applicable |
-| IReactorFDSet | ❌ Not supported | |
+| IReactorFDSet | ⚠️ Stub | Interface declared for trial compatibility; methods raise `NotImplementedError` |
 | IReactorMulticast | ❌ Not implemented | |
 | IReactorPluggableNameResolver | ❌ Not implemented | |
 | IReactorPluggableResolver | ❌ Not implemented | |
@@ -22,7 +22,7 @@ Twisted-compatible interface.
 | IReactorSSL | ❌ Not implemented | |
 | IReactorTCP | ❌ Not implemented | |
 | IReactorThreads | ❌ Not implemented | |
-| IReactorTime | ❌ Not supported | |
+| IReactorTime | ✅ Full | |
 | IReactorUDP | ❌ Not implemented | |
 | IReactorUNIX | ❌ Not implemented | |
 | IReactorUNIXDatagram | ❌ Not implemented | |
@@ -33,7 +33,74 @@ Twisted-compatible interface.
 - ⚠️ **Stub**: Interface declared but methods raise; exists only for framework compatibility (e.g., trial)
 - ❌ **Not supported**: Feature not available in asyncio (e.g., SSL clients, UDP connect)
 
+## Installation
+
+```bash
+pip install -U txasyncio
+```
+
+**Requirements:** Python 3.11+
+
+## Quick Start
+
+```python
+"""Example: Running an asyncio app with a Twisted reactor."""
+
+import asyncio
+
+import httpx
+
+from txasyncio.asyncioreactor import AsyncioReactor
+
+from twisted.internet.main import installReactor
+
+
+async def main():
+    async def request():
+        async with httpx.AsyncClient() as client:
+            resp = await client.get("https://api.github.com")
+            return resp.text[:100]
+
+    content = await request()
+    print("Got:", content)
+
+
+def main_entry():
+    event_loop = asyncio.new_event_loop()
+    reactor = AsyncioReactor(event_loop)
+    installReactor(reactor)
+
+    event_loop.run_until_complete(main())
+
+
+if __name__ == "__main__":
+    main_entry()
+```
+
+## Testing
+
+Run all the tests with:
+
+```bash
+python -m pytest
+```
+
+Or a single test with:
+
+```bash
+pytest tests/test_reactor.py -v
+```
+
+### Linting & Type Checking
+
+Ruff & mypy are used for linting/type checking:
+
+```bash
+./lint.sh
+```
+
 ## Credits
 
-Based on Twisted's reactor interface and inspiration from https://github.com/twisted/twisted/issues/9968 and
-https://github.com/twisted/twisted/issues/9967
+Based on Twisted's reactor interface and asyncio compatibility with contributions from the asyncio community.
+
+See https://github.com/twisted/twisted/issues/9968 and https://github.com/twisted/twisted/issues/9967
