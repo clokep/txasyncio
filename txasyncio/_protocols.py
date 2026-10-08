@@ -12,7 +12,7 @@ from twisted.internet.protocol import (
 )
 from twisted.python.failure import Failure
 
-from txasyncio._transports import AsyncioTransport
+from txasyncio._transports import AsyncioSSLTransport, AsyncioTransport
 
 
 class NoProtocolError(Exception):
@@ -26,6 +26,8 @@ class AsyncioProtocol(asyncio.Protocol):
     ``connection_lost`` hooks; we forward to the wrapped Twisted protocol.
     """
 
+    transport_class = AsyncioTransport
+
     def __init__(self, twisted_protocol: IProtocol) -> None:
         self._twisted_protocol = twisted_protocol
         self._transport: AsyncioTransport | None = None
@@ -34,7 +36,7 @@ class AsyncioProtocol(asyncio.Protocol):
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         loop = getattr(transport, "_loop", None)
-        self._transport = AsyncioTransport(transport, loop)
+        self._transport = self.transport_class(transport, loop)
         self._twisted_protocol.makeConnection(self._transport)
 
     def data_received(self, data: bytes) -> None:
@@ -89,6 +91,10 @@ class AsyncioDatagramProtocol(asyncio.DatagramProtocol):
         self._twisted_protocol.stopProtocol()  # type: ignore[no-untyped-call]
 
 
+class AsyncioSSLProtocol(AsyncioProtocol):
+    transport_class = AsyncioSSLTransport
+
+
 class AsyncioConnectedDatagramProtocol(asyncio.DatagramProtocol):
     """Bridges asyncio's datagram protocol into Twisted's ConnectedDatagramProtocol."""
 
@@ -110,12 +116,14 @@ class AsyncioConnectedDatagramProtocol(asyncio.DatagramProtocol):
 
 
 def create_protocol_factory(
-    factory: Factory, address: IAddress
+    factory: Factory,
+    address: IAddress,
+    protocol: type[AsyncioProtocol] = AsyncioProtocol,
 ) -> Callable[[], AsyncioProtocol]:
     def protocol_factory() -> AsyncioProtocol:
         twisted_protocol = factory.buildProtocol(address)
         if twisted_protocol is None:
             raise NoProtocolError("Factory returned None for protocol")
-        return AsyncioProtocol(twisted_protocol)
+        return protocol(twisted_protocol)
 
     return protocol_factory

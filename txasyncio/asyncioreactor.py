@@ -55,6 +55,7 @@ from twisted.internet.interfaces import (
     IHostnameResolver,
     IListeningPort,
     IMulticastTransport,
+    IOpenSSLContextFactory,
     IProcessProtocol,
     IProcessTransport,
     IReactorCore,
@@ -64,6 +65,7 @@ from twisted.internet.interfaces import (
     IReactorPluggableResolver,
     IReactorProcess,
     IReactorSocket,
+    IReactorSSL,
     IReactorTCP,
     IReactorThreads,
     IReactorTime,
@@ -80,11 +82,12 @@ from twisted.internet.protocol import (
     DatagramProtocol,
     ServerFactory,
 )
+from twisted.internet.ssl import ClientContextFactory
 from twisted.python.runtime import seconds as runtimeSeconds
 from twisted.python.threadpool import ThreadPool
 from zope.interface import implementer
 
-from txasyncio._connectors import TCPConnector, UNIXConnector
+from txasyncio._connectors import SSLConnector, TCPConnector, UNIXConnector
 from txasyncio._helpers import _address_from_sockaddr, _extract_port
 from txasyncio._ports import (
     ListeningPort,
@@ -96,8 +99,10 @@ from txasyncio._protocols import (
     AsyncioConnectedDatagramProtocol,
     AsyncioDatagramProtocol,
     AsyncioProtocol,
+    AsyncioSSLProtocol,
     create_protocol_factory,
 )
+from txasyncio._ssl import _resolveServerSSLContext
 from txasyncio._transports import AsyncioProcessTransport
 
 T = TypeVar("T")
@@ -178,6 +183,7 @@ def _inFilesystemNamespace(path: str) -> bool:
     IReactorUDP,
     IReactorThreads,
     IReactorSocket,
+    IReactorSSL,
     IReactorPluggableNameResolver,
     IReactorPluggableResolver,
 )
@@ -1146,3 +1152,123 @@ class AsyncioReactor:
         return AsyncioProcessTransport(
             self, self._loop, processProtocol, process, child_fds_dict
         )
+
+    # ------------------------------------------------------------------
+    # IReactorSSL
+    # ------------------------------------------------------------------
+
+    def connectSSL(  # type: ignore[override]
+        self,
+        host: str,
+        port: int,
+        factory: ClientFactory,
+        contextFactory: ClientContextFactory,
+        timeout: float = 30.0,
+        bindAddress: tuple[str, int] | None = None,
+    ) -> IConnector:
+        if abstract.isIPv6Address(host):
+            twisted_address: IAddress = IPv6Address("TCP", host, port)
+        else:
+            twisted_address = IPv4Address("TCP", host, port)
+
+        connector = SSLConnector(
+            twisted_address,  # type: ignore[arg-type]
+            factory,
+            contextFactory,
+            timeout,
+            self._loop,
+            bindAddress,
+        )
+        connector.connect()
+        return connector
+
+    def listenSSL(  # type: ignore[override]
+        self,
+        port: int,
+        factory: ServerFactory,
+        contextFactory: IOpenSSLContextFactory,
+        backlog: int = 50,
+        interface: str = "",
+    ) -> IListeningPort:
+        sslContext = _resolveServerSSLContext(contextFactory)
+        is_ipv6 = abstract.isIPv6Address(interface)
+
+        if is_ipv6:
+            twisted_address: IAddress = IPv6Address("TCP", interface, port)
+        else:
+            twisted_address = IPv4Address("TCP", interface, port)
+
+        protocol_factory = create_protocol_factory(
+            factory, twisted_address, AsyncioSSLProtocol
+        )
+
+        if interface == "::":
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            try:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                try:
+                    server = run_coroutine_sync(
+                        self._loop.create_server(
+                            protocol_factory,
+                            "",
+                            port,
+                            backlog=backlog,
+                            ssl=sslContext,
+                            family=socket.AF_UNSPEC,
+                        ),
+                        loop=self._loop,
+                    )
+                except OSError as e:
+                    raise error.CannotListenError(interface, port, e)  # type: ignore[no-untyped-call]
+                except Exception:
+                    raise
+                actual_port = _extract_port(server)
+                twisted_address = IPv6Address("TCP", interface, actual_port)
+                return ListeningPort(server, twisted_address, factory)
+
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setblocking(False)
+            sock.bind(("::", port))
+            actual_port = sock.getsockname()[1]
+            sock.listen(backlog)
+
+            try:
+                server = run_coroutine_sync(
+                    self._loop.create_server(
+                        protocol_factory, sock=sock, ssl=sslContext
+                    ),
+                    loop=self._loop,
+                )
+            except OSError as e:
+                raise error.CannotListenError(interface, port, e)  # type: ignore[no-untyped-call]
+            except Exception:
+                raise
+
+            twisted_address = IPv6Address("TCP", interface, actual_port)
+        else:
+            server_host = interface or None
+            try:
+                server = run_coroutine_sync(
+                    self._loop.create_server(
+                        protocol_factory,
+                        server_host,
+                        port,
+                        backlog=backlog,
+                        ssl=sslContext,
+                        family=socket.AF_UNSPEC,
+                    ),
+                    loop=self._loop,
+                )
+            except OSError as e:
+                raise error.CannotListenError(interface, port, e)  # type: ignore[no-untyped-call]
+            except Exception:
+                raise
+
+            actual_port = _extract_port(server)
+            if is_ipv6:
+                twisted_address = IPv6Address("TCP", interface, actual_port)
+            else:
+                twisted_address = IPv4Address("TCP", interface, actual_port)
+
+        return ListeningPort(server, twisted_address, factory)

@@ -13,6 +13,7 @@ from twisted.internet.interfaces import (
     IProducer,
     IPushProducer,
     IReactorCore,
+    ISSLTransport,
     ITransport,
 )
 from twisted.python.failure import Failure
@@ -333,3 +334,15 @@ class AsyncioTransport:
 
     # This isn't on the interface
     disconnecting = False
+
+
+@implementer(ISSLTransport)
+class AsyncioSSLTransport(AsyncioTransport):
+    """An AsyncioTransport that wraps an SSL/TLS connection.
+
+    Provides ``ISSLTransport`` so that Twisted code (e.g. ``HTTPChannel.isSecure``)
+    can detect that the connection is encrypted.
+    """
+
+    def getPeerCertificate(self) -> object:
+        return self._transport.get_extra_info("peercert")

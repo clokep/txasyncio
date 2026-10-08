@@ -19,7 +19,7 @@ Twisted-compatible interface.
 | IReactorPluggableResolver | ⚠️ Partial | The name resolver is unused by asyncio |
 | IReactorProcess | ⚠️ Partial | Some parameters are not supported |
 | IReactorSocket | ✅ Full | |
-| IReactorSSL | ❌ Not implemented | |
+| IReactorSSL | ⚠️ Partial | client cert auth not supported |
 | IReactorTCP | ⚠️ Partial | `bindAddress` has edge cases |
 | IReactorThreads | ✅ Full | Via ThreadPool (`callInThread`/`callFromThread`) |
 | IReactorTime | ✅ Full | |

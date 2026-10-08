@@ -20,6 +20,7 @@ from twisted.internet.interfaces import (
     IProducer,
     IReactorSocket,
     IReactorTCP,
+    ISSLTransport,
     IUDPTransport,
 )
 from twisted.internet.protocol import (
@@ -31,8 +32,8 @@ from twisted.internet.protocol import (
 from zope.interface import implementer
 
 from txasyncio._connectors import TCPConnector
-from txasyncio._protocols import AsyncioProtocol
-from txasyncio._transports import AsyncioTransport
+from txasyncio._protocols import AsyncioProtocol, AsyncioSSLProtocol
+from txasyncio._transports import AsyncioSSLTransport, AsyncioTransport
 from txasyncio.asyncioreactor import AsyncioReactor
 
 
@@ -592,6 +593,61 @@ class TestConnector:
         assert connector is factory._called_connector
 
         reactor._loop.stop()
+
+
+class TestSSLTransport:
+    def test_ssl_transport_provides_issltransport(self) -> None:
+        mock_transport = MagicMock()
+        mock_transport.get_extra_info.side_effect = lambda key: {
+            "ssl_object": object(),
+            "peercert": b"certdata",
+        }.get(key)
+        ssl_transport = AsyncioSSLTransport(mock_transport)
+        assert ISSLTransport.providedBy(ssl_transport)
+
+    def test_plain_transport_does_not_provide_issltransport(self) -> None:
+        mock_transport = MagicMock()
+        mock_transport.get_extra_info.side_effect = lambda key: {}
+        plain_transport = AsyncioTransport(mock_transport)
+        assert not ISSLTransport.providedBy(plain_transport)
+
+    def test_getPeerCertificate_returns_peercert(self) -> None:
+
+        expected_cert = b"certdata"
+        mock_transport = MagicMock()
+        mock_transport.get_extra_info.side_effect = lambda key: {
+            "ssl_object": object(),
+            "peercert": expected_cert,
+        }.get(key)
+        ssl_transport = AsyncioSSLTransport(mock_transport)
+        assert ssl_transport.getPeerCertificate() == expected_cert
+
+    def test_getPeerCertificate_no_peercert(self) -> None:
+        mock_transport = MagicMock()
+        mock_transport.get_extra_info.side_effect = lambda key: {
+            "ssl_object": object()
+        }.get(key)
+        ssl_transport = AsyncioSSLTransport(mock_transport)
+        assert ssl_transport.getPeerCertificate() is None
+
+    def test_connection_made_uses_ssl_transport_when_ssl(self) -> None:
+        mock_twisted_proto = MagicMock()
+        wrapper = AsyncioSSLProtocol(mock_twisted_proto)
+        asyncio_transport = MagicMock()
+        asyncio_transport.get_extra_info.side_effect = lambda key: {
+            "ssl_object": object()
+        }.get(key)
+        wrapper.connection_made(asyncio_transport)
+        assert isinstance(wrapper._transport, AsyncioSSLTransport)
+
+    def test_connection_made_uses_plain_transport_when_not_ssl(self) -> None:
+        mock_twisted_proto = MagicMock()
+        wrapper = AsyncioProtocol(mock_twisted_proto)
+        asyncio_transport = MagicMock()
+        asyncio_transport.get_extra_info.return_value = None
+        wrapper.connection_made(asyncio_transport)
+        assert isinstance(wrapper._transport, AsyncioTransport)
+        assert not ISSLTransport.providedBy(wrapper._transport)
 
 
 class TestProducerConsumer:
