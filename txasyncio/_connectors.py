@@ -4,7 +4,7 @@ import socket
 from collections.abc import Callable
 from typing import Generic, TypeVar
 
-from twisted.internet.address import IPv4Address, IPv6Address
+from twisted.internet.address import IPv4Address, IPv6Address, UNIXAddress
 from twisted.internet.interfaces import (
     IAddress,
     IConnector,
@@ -102,3 +102,15 @@ class TCPConnector(AsyncioConnector[IPv4Address | IPv6Address]):
             local_addr=self._bindAddress,
             family=socket.AF_INET6 if isinstance(self._address, IPv6Address) else 0,
         )
+
+
+class UNIXConnector(AsyncioConnector[UNIXAddress]):
+    """Wraps an asyncio outgoing UNIX connection as an IConnector."""
+
+    async def _create_connection(
+        self, factory: Callable[[], asyncio.Protocol]
+    ) -> tuple[asyncio.Transport, asyncio.Protocol]:
+        address = (
+            self._address.name.decode() if self._address.name is not None else None
+        )
+        return await self._loop.create_unix_connection(factory, address)

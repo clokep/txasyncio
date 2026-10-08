@@ -35,7 +35,7 @@ from typing import Any, AnyStr, TypeVar
 
 from twisted.internet import abstract, defer, error
 from twisted.internet._resolver import GAIResolver
-from twisted.internet.address import IPv4Address, IPv6Address
+from twisted.internet.address import IPv4Address, IPv6Address, UNIXAddress
 from twisted.internet.base import (  # type: ignore[attr-defined]
     BlockingResolver,
     DelayedCall,
@@ -59,6 +59,7 @@ from twisted.internet.interfaces import (
     IReactorTCP,
     IReactorThreads,
     IReactorTime,
+    IReactorUNIX,
     IReadDescriptor,
     IResolverSimple,
     IWriteDescriptor,
@@ -68,7 +69,7 @@ from twisted.python.runtime import seconds as runtimeSeconds
 from twisted.python.threadpool import ThreadPool
 from zope.interface import implementer
 
-from txasyncio._connectors import TCPConnector
+from txasyncio._connectors import TCPConnector, UNIXConnector
 from txasyncio._helpers import _extract_port
 from txasyncio._ports import ListeningPort
 from txasyncio._protocols import create_protocol_factory
@@ -141,6 +142,7 @@ def run_in_new_loop(coroutine: Coroutine[Any, Any, T]) -> T:
     IReactorProcess,
     IReactorTime,
     IReactorTCP,
+    IReactorUNIX,
     IReactorThreads,
     IReactorPluggableNameResolver,
     IReactorPluggableResolver,
@@ -659,6 +661,49 @@ class AsyncioReactor:
             self._loop,
             bindAddress,
         )
+        connector.connect()
+        return connector
+
+    # ------------------------------------------------------------------
+    # IReactorUNIX
+    # ------------------------------------------------------------------
+
+    def listenUNIX(  # type: ignore[override]
+        self,
+        address: str,
+        factory: ServerFactory,
+        backlog: int = 50,
+        mode: int = 0o666,
+        wantPID: bool = False,
+    ) -> IListeningPort:
+        twisted_address = UNIXAddress(address)
+        protocol_factory = create_protocol_factory(factory, twisted_address)
+
+        try:
+            server = run_coroutine_sync(
+                self._loop.create_unix_server(
+                    protocol_factory,
+                    path=address,
+                    backlog=backlog,
+                ),
+                loop=self._loop,
+            )
+        except OSError as e:
+            raise error.CannotListenError(str, 0, e)  # type: ignore[no-untyped-call]
+        except Exception:
+            raise
+
+        return ListeningPort(server, twisted_address, factory)
+
+    def connectUNIX(
+        self,
+        address: str,
+        factory: ClientFactory,
+        timeout: float = 30.0,
+        checkPID: bool = False,
+    ) -> IConnector:
+        twisted_address = UNIXAddress(address)
+        connector = UNIXConnector(twisted_address, factory, timeout, self._loop)
         connector.connect()
         return connector
 

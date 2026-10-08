@@ -24,7 +24,7 @@ Twisted-compatible interface.
 | IReactorThreads | ✅ Full | Via ThreadPool (`callInThread`/`callFromThread`) |
 | IReactorTime | ✅ Full | |
 | IReactorUDP | ❌ Not implemented | |
-| IReactorUNIX | ❌ Not implemented | |
+| IReactorUNIX | ⚠️ Partial | `mode`/`wantPID`/`checkPID` ignored |
 | IReactorUNIXDatagram | ❌ Not implemented | |
 | IReactorWin32Events | ❌ Not supported | Not applicable, platform-specific |
 
