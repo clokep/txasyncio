@@ -24,12 +24,13 @@ Usage::
 import asyncio
 import functools
 import signal
+import subprocess
 import threading
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from heapq import heapify, heappop, heappush
 from types import FrameType
-from typing import Any, TypeVar
+from typing import Any, AnyStr, TypeVar
 
 from twisted.internet import abstract, defer
 from twisted.internet._resolver import GAIResolver
@@ -44,10 +45,13 @@ from twisted.internet.base import (  # type: ignore[attr-defined]
 from twisted.internet.defer import Deferred
 from twisted.internet.interfaces import (
     IHostnameResolver,
+    IProcessProtocol,
+    IProcessTransport,
     IReactorCore,
     IReactorFDSet,
     IReactorPluggableNameResolver,
     IReactorPluggableResolver,
+    IReactorProcess,
     IReactorThreads,
     IReactorTime,
     IReadDescriptor,
@@ -57,6 +61,8 @@ from twisted.internet.interfaces import (
 from twisted.python.runtime import seconds as runtimeSeconds
 from twisted.python.threadpool import ThreadPool
 from zope.interface import implementer
+
+from txasyncio._transports import AsyncioProcessTransport
 
 T = TypeVar("T")
 
@@ -136,6 +142,7 @@ def _address_from_sockaddr(
 @implementer(
     IReactorCore,
     IReactorFDSet,
+    IReactorProcess,
     IReactorTime,
     IReactorThreads,
     IReactorPluggableNameResolver,
@@ -584,3 +591,58 @@ class AsyncioReactor:
         self.resolver = resolver
         self._nameResolver = _SimpleResolverComplexifier(resolver)
         return old
+
+    # ------------------------------------------------------------------
+    # IReactorProcess
+    # ------------------------------------------------------------------
+
+    def spawnProcess(
+        self,
+        processProtocol: IProcessProtocol,
+        executable: bytes | str,
+        args: Sequence[bytes | str] = (),
+        env: Mapping[AnyStr, AnyStr] | None = None,
+        path: None | bytes | str = None,
+        uid: int | None = None,
+        gid: int | None = None,
+        usePTY: bool = False,
+        childFDs: Mapping[int, int | str] | None = None,
+    ) -> IProcessTransport:
+        if usePTY:
+            raise NotImplementedError("usePTY is not supported")
+        if uid is not None:
+            raise NotImplementedError("uid is not supported")
+        if gid is not None:
+            raise NotImplementedError("gid is not supported")
+
+        if childFDs is None:
+            childFDs = {0: "w", 1: "r", 2: "r"}
+        child_fds_dict: dict[int, int | str] = dict(childFDs)
+
+        stdin = subprocess.PIPE if 0 in childFDs and childFDs.get(0) == "w" else None
+        stdout = subprocess.PIPE if 1 in childFDs and childFDs.get(1) == "r" else None
+        stderr = subprocess.PIPE if 2 in childFDs and childFDs.get(2) == "r" else None
+
+        pass_fds = [fd for fd, target in childFDs.items() if isinstance(target, int)]
+
+        subprocess_kwargs: dict[str, Any] = {
+            "stdin": stdin,
+            "stdout": stdout,
+            "stderr": stderr,
+            "cwd": path,
+        }
+        if env is not None:
+            subprocess_kwargs["env"] = dict(env)
+        if pass_fds:
+            subprocess_kwargs["pass_fds"] = pass_fds
+
+        coro = asyncio.create_subprocess_exec(
+            executable,
+            *args,
+            **subprocess_kwargs,
+        )
+
+        process = run_coroutine_sync(coro, loop=self._loop)
+        return AsyncioProcessTransport(
+            self, self._loop, processProtocol, process, child_fds_dict
+        )

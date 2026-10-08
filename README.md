@@ -17,7 +17,7 @@ Twisted-compatible interface.
 | IReactorMulticast | ❌ Not implemented | |
 | IReactorPluggableNameResolver | ⚠️ Partial | The name resolver is unused by asyncio |
 | IReactorPluggableResolver | ⚠️ Partial | The name resolver is unused by asyncio |
-| IReactorProcess | ❌ Not implemented | |
+| IReactorProcess | ⚠️ Partial | Some parameters are not supported |
 | IReactorSocket | ❌ Not implemented | |
 | IReactorSSL | ❌ Not implemented | |
 | IReactorTCP | ❌ Not implemented | |
