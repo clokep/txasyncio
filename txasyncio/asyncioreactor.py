@@ -49,30 +49,37 @@ from twisted.internet.interfaces import (
     IConnector,
     IHostnameResolver,
     IListeningPort,
+    IMulticastTransport,
     IProcessProtocol,
     IProcessTransport,
     IReactorCore,
     IReactorFDSet,
+    IReactorMulticast,
     IReactorPluggableNameResolver,
     IReactorPluggableResolver,
     IReactorProcess,
     IReactorTCP,
     IReactorThreads,
     IReactorTime,
+    IReactorUDP,
     IReactorUNIX,
     IReadDescriptor,
     IResolverSimple,
     IWriteDescriptor,
 )
-from twisted.internet.protocol import ClientFactory, ServerFactory
+from twisted.internet.protocol import (
+    ClientFactory,
+    DatagramProtocol,
+    ServerFactory,
+)
 from twisted.python.runtime import seconds as runtimeSeconds
 from twisted.python.threadpool import ThreadPool
 from zope.interface import implementer
 
 from txasyncio._connectors import TCPConnector, UNIXConnector
 from txasyncio._helpers import _extract_port
-from txasyncio._ports import ListeningPort
-from txasyncio._protocols import create_protocol_factory
+from txasyncio._ports import ListeningPort, MulticastListeningPort, UDPListeningPort
+from txasyncio._protocols import AsyncioDatagramProtocol, create_protocol_factory
 from txasyncio._transports import AsyncioProcessTransport
 
 T = TypeVar("T")
@@ -139,10 +146,12 @@ def run_in_new_loop(coroutine: Coroutine[Any, Any, T]) -> T:
 @implementer(
     IReactorCore,
     IReactorFDSet,
+    IReactorMulticast,
     IReactorProcess,
     IReactorTime,
     IReactorTCP,
     IReactorUNIX,
+    IReactorUDP,
     IReactorThreads,
     IReactorPluggableNameResolver,
     IReactorPluggableResolver,
@@ -706,6 +715,102 @@ class AsyncioReactor:
         connector = UNIXConnector(twisted_address, factory, timeout, self._loop)
         connector.connect()
         return connector
+
+    # ------------------------------------------------------------------
+    # IReactorUDP
+    # ------------------------------------------------------------------
+
+    def listenUDP(
+        self,
+        port: int,
+        protocol: DatagramProtocol,
+        interface: str = "",
+        maxPacketSize: int = 8192,
+    ) -> IListeningPort:
+        twisted_protocol = protocol
+        is_ipv6 = abstract.isIPv6Address(interface)
+        addr = interface or ("::" if is_ipv6 else "0.0.0.0")
+
+        asyncio_proto = AsyncioDatagramProtocol(twisted_protocol)
+
+        if interface == "::":
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            try:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                sock.close()
+                transport, _protocol = run_coroutine_sync(
+                    self._loop.create_datagram_endpoint(
+                        lambda: asyncio_proto,
+                        local_addr=(addr, port),
+                    ),
+                    loop=self._loop,
+                )
+                assert isinstance(transport, asyncio.DatagramTransport)
+                udp_port = UDPListeningPort(
+                    transport, twisted_protocol, port, interface
+                )
+                twisted_protocol.makeConnection(udp_port)
+                return udp_port
+
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("::", port))
+            transport, _protocol = run_coroutine_sync(
+                self._loop.create_datagram_endpoint(lambda: asyncio_proto, sock=sock),
+                loop=self._loop,
+            )
+        else:
+            transport, _protocol = run_coroutine_sync(
+                self._loop.create_datagram_endpoint(
+                    lambda: asyncio_proto,
+                    local_addr=(addr, port),
+                ),
+                loop=self._loop,
+            )
+        assert isinstance(transport, asyncio.DatagramTransport)
+
+        udp_port = UDPListeningPort(transport, twisted_protocol, port, interface)
+        twisted_protocol.makeConnection(udp_port)
+        return udp_port
+
+    # ------------------------------------------------------------------
+    # IReactorMulticast
+    # ------------------------------------------------------------------
+
+    def listenMulticast(
+        self,
+        port: int,
+        protocol: DatagramProtocol,
+        interface: str = "",
+        maxPacketSize: int = 8192,
+        listenMultiple: bool = False,
+    ) -> IMulticastTransport:
+        twisted_protocol = protocol
+        is_ipv6 = abstract.isIPv6Address(interface)
+        addr = interface or ("::" if is_ipv6 else "0.0.0.0")
+
+        sock_family = socket.AF_INET6 if is_ipv6 else socket.AF_INET
+        sock = socket.socket(sock_family, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if listenMultiple and hasattr(socket, "SO_REUSEPORT"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sock.bind((addr, port))
+
+        asyncio_proto = AsyncioDatagramProtocol(twisted_protocol)
+        transport, _protocol = run_coroutine_sync(
+            self._loop.create_datagram_endpoint(
+                lambda: asyncio_proto,
+                sock=sock,
+            ),
+            loop=self._loop,
+        )
+        assert isinstance(transport, asyncio.DatagramTransport)
+
+        mc_port = MulticastListeningPort(
+            transport, twisted_protocol, port, interface, self, sock
+        )
+        twisted_protocol.makeConnection(mc_port)
+        return mc_port
 
     # ------------------------------------------------------------------
     # IReactorThreads

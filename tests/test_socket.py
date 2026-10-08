@@ -19,6 +19,7 @@ from twisted.internet.interfaces import (
 )
 from twisted.internet.protocol import (
     ClientFactory,
+    DatagramProtocol,
     Protocol,
     ServerFactory,
 )
@@ -324,6 +325,14 @@ class TestIPv6Support:
         assert server_data == [b"ping"]
         assert client_data == [b"pong"]
 
+    def test_listenUDP_ipv6(self, reactor: AsyncioReactor) -> None:
+
+        port = reactor.listenUDP(0, DatagramProtocol(), interface="::1")
+        host = port.getHost()
+        assert isinstance(host, IPv6Address)
+        assert host.host == "::1"
+        port.stopListening()
+
     def test_connectTCP_ipv6(self, reactor: AsyncioReactor) -> None:
         server_connected: list[bool] = []
 
@@ -414,6 +423,44 @@ class TestDualStackSupport:
         port.stopListening()
 
         assert len(connected) == 1
+
+    @pytest.mark.parametrize(
+        "client_addr",
+        [
+            pytest.param("127.0.0.1", id="ipv4"),
+            pytest.param("::1", id="ipv6"),
+        ],
+    )
+    def test_listenUDP_dualstack_receives(
+        self, reactor: AsyncioReactor, client_addr: str
+    ) -> None:
+        received: list[tuple[bytes, object]] = []
+
+        class ServerProtocol(DatagramProtocol):
+            def datagramReceived(self, datagram: bytes, addr: object) -> None:
+                received.append((datagram, addr))
+                reactor.crash()
+
+        port = reactor.listenUDP(0, ServerProtocol(), interface="::")
+        server_host = cast(IPv6Address, port.getHost())
+        server_port = server_host.port
+
+        def send() -> None:
+            sock = socket.socket(
+                socket.AF_INET6 if ":" in client_addr else socket.AF_INET,
+                socket.SOCK_DGRAM,
+            )
+            try:
+                sock.sendto(b"hello", (client_addr, server_port))
+            finally:
+                sock.close()
+
+        reactor.callWhenRunning(send)
+        reactor.run(installSignalHandlers=False)
+        port.stopListening()
+
+        assert len(received) == 1
+        assert received[0][0] == b"hello"
 
 
 class _TestFactory(ClientFactory):

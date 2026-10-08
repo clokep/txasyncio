@@ -14,7 +14,7 @@ Twisted-compatible interface.
 | IReactorCore | ✅ Full | |
 | IReactorDaemonize | ❌ Not supported | `beforeDaemonize`/`afterDaemonize` not applicable |
 | IReactorFDSet | ⚠️ Stub | Interface declared for trial compatibility; methods raise `NotImplementedError` |
-| IReactorMulticast | ❌ Not implemented | |
+| IReactorMulticast | ✅ Full | |
 | IReactorPluggableNameResolver | ⚠️ Partial | The name resolver is unused by asyncio |
 | IReactorPluggableResolver | ⚠️ Partial | The name resolver is unused by asyncio |
 | IReactorProcess | ⚠️ Partial | Some parameters are not supported |
@@ -23,7 +23,7 @@ Twisted-compatible interface.
 | IReactorTCP | ⚠️ Partial | `bindAddress` has edge cases |
 | IReactorThreads | ✅ Full | Via ThreadPool (`callInThread`/`callFromThread`) |
 | IReactorTime | ✅ Full | |
-| IReactorUDP | ❌ Not implemented | |
+| IReactorUDP | ✅ Full | |
 | IReactorUNIX | ⚠️ Partial | `mode`/`wantPID`/`checkPID` ignored |
 | IReactorUNIXDatagram | ❌ Not implemented | |
 | IReactorWin32Events | ❌ Not supported | Not applicable, platform-specific |

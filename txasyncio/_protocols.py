@@ -1,8 +1,14 @@
 import asyncio
 from collections.abc import Callable
 
-from twisted.internet.interfaces import IAddress, IProtocol
-from twisted.internet.protocol import Factory
+from twisted.internet.interfaces import (
+    IAddress,
+    IProtocol,
+)
+from twisted.internet.protocol import (
+    DatagramProtocol,
+    Factory,
+)
 from twisted.python.failure import Failure
 
 from txasyncio._transports import AsyncioTransport
@@ -60,6 +66,26 @@ class AsyncioProtocol(asyncio.Protocol):
         """
         if self._transport is not None:
             self._transport.resumeProducer()
+
+
+class AsyncioDatagramProtocol(asyncio.DatagramProtocol):
+    """Bridges asyncio's datagram protocol into Twisted's DatagramProtocol world."""
+
+    def __init__(self, twisted_protocol: DatagramProtocol) -> None:
+        self._twisted_protocol = twisted_protocol
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        # Twisted's DatagramProtocol.makeConnection is called by UDPListeningPort.startListening
+        pass
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self._twisted_protocol.datagramReceived(data, addr)
+
+    def error_received(self, exc: Exception) -> None:
+        self._twisted_protocol.connectionRefused()  # type: ignore[no-untyped-call]
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._twisted_protocol.stopProtocol()  # type: ignore[no-untyped-call]
 
 
 def create_protocol_factory(
