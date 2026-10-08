@@ -25,7 +25,7 @@ Twisted-compatible interface.
 | IReactorTime | ✅ Full | |
 | IReactorUDP | ✅ Full | |
 | IReactorUNIX | ⚠️ Partial | `mode`/`wantPID`/`checkPID` ignored |
-| IReactorUNIXDatagram | ❌ Not implemented | |
+| IReactorUNIXDatagram | ✅ Full | |
 | IReactorWin32Events | ❌ Not supported | Not applicable, platform-specific |
 
 - ✅ **Full**: All methods implemented with correct signatures

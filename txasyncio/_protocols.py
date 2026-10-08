@@ -6,6 +6,7 @@ from twisted.internet.interfaces import (
     IProtocol,
 )
 from twisted.internet.protocol import (
+    ConnectedDatagramProtocol,
     DatagramProtocol,
     Factory,
 )
@@ -80,6 +81,26 @@ class AsyncioDatagramProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         self._twisted_protocol.datagramReceived(data, addr)
+
+    def error_received(self, exc: Exception) -> None:
+        self._twisted_protocol.connectionRefused()  # type: ignore[no-untyped-call]
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._twisted_protocol.stopProtocol()  # type: ignore[no-untyped-call]
+
+
+class AsyncioConnectedDatagramProtocol(asyncio.DatagramProtocol):
+    """Bridges asyncio's datagram protocol into Twisted's ConnectedDatagramProtocol."""
+
+    def __init__(self, twisted_protocol: ConnectedDatagramProtocol) -> None:
+        self._twisted_protocol = twisted_protocol
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        # makeConnection is called by UNIXDatagramListeningPort.startListening
+        pass
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int] | str) -> None:
+        self._twisted_protocol.datagramReceived(data)  # type: ignore[no-untyped-call]
 
     def error_received(self, exc: Exception) -> None:
         self._twisted_protocol.connectionRefused()  # type: ignore[no-untyped-call]

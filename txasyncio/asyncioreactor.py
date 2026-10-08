@@ -23,6 +23,7 @@ Usage::
 
 import asyncio
 import functools
+import os
 import signal
 import socket
 import subprocess
@@ -63,12 +64,14 @@ from twisted.internet.interfaces import (
     IReactorTime,
     IReactorUDP,
     IReactorUNIX,
+    IReactorUNIXDatagram,
     IReadDescriptor,
     IResolverSimple,
     IWriteDescriptor,
 )
 from twisted.internet.protocol import (
     ClientFactory,
+    ConnectedDatagramProtocol,
     DatagramProtocol,
     ServerFactory,
 )
@@ -78,8 +81,17 @@ from zope.interface import implementer
 
 from txasyncio._connectors import TCPConnector, UNIXConnector
 from txasyncio._helpers import _extract_port
-from txasyncio._ports import ListeningPort, MulticastListeningPort, UDPListeningPort
-from txasyncio._protocols import AsyncioDatagramProtocol, create_protocol_factory
+from txasyncio._ports import (
+    ListeningPort,
+    MulticastListeningPort,
+    UDPListeningPort,
+    UNIXDatagramListeningPort,
+)
+from txasyncio._protocols import (
+    AsyncioConnectedDatagramProtocol,
+    AsyncioDatagramProtocol,
+    create_protocol_factory,
+)
 from txasyncio._transports import AsyncioProcessTransport
 
 T = TypeVar("T")
@@ -138,6 +150,11 @@ def run_in_new_loop(coroutine: Coroutine[Any, Any, T]) -> T:
         new_loop.close()
 
 
+def _inFilesystemNamespace(path: str) -> bool:
+    """Check if path is in the filesystem namespace (not abstract)."""
+    return not path or path[0] != "\0"
+
+
 # ---------------------------------------------------------------------------
 # Reactor
 # ---------------------------------------------------------------------------
@@ -151,6 +168,7 @@ def run_in_new_loop(coroutine: Coroutine[Any, Any, T]) -> T:
     IReactorTime,
     IReactorTCP,
     IReactorUNIX,
+    IReactorUNIXDatagram,
     IReactorUDP,
     IReactorThreads,
     IReactorPluggableNameResolver,
@@ -811,6 +829,73 @@ class AsyncioReactor:
         )
         twisted_protocol.makeConnection(mc_port)
         return mc_port
+
+    # ------------------------------------------------------------------
+    # IReactorUNIXDatagram
+    # ------------------------------------------------------------------
+
+    def listenUNIXDatagram(
+        self,
+        address: str,
+        protocol: DatagramProtocol,
+        maxPacketSize: int = 8192,
+        mode: int = 0o666,
+    ) -> IListeningPort:
+        asyncio_proto = AsyncioDatagramProtocol(protocol)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            sock.bind(address)
+            if _inFilesystemNamespace(address):
+                os.chmod(address, mode)
+            transport, _protocol = run_coroutine_sync(
+                self._loop.create_datagram_endpoint(
+                    lambda: asyncio_proto,
+                    sock=sock,
+                ),
+                loop=self._loop,
+            )
+        except OSError as e:
+            sock.close()
+            raise error.CannotListenError(str, 0, e)  # type: ignore[no-untyped-call]
+
+        assert isinstance(transport, asyncio.DatagramTransport)
+
+        unix_port = UNIXDatagramListeningPort(transport, protocol, address, mode)
+        protocol.makeConnection(unix_port)  # type: ignore[arg-type]
+        return unix_port
+
+    def connectUNIXDatagram(  # type: ignore[override]
+        self,
+        address: str,
+        protocol: ConnectedDatagramProtocol,
+        maxPacketSize: int = 8192,
+        mode: int = 0o666,
+        bindAddress: str | None = None,
+    ) -> IListeningPort:
+        asyncio_proto = AsyncioConnectedDatagramProtocol(protocol)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            if bindAddress is not None:
+                sock.bind(bindAddress)
+                if _inFilesystemNamespace(bindAddress):
+                    os.chmod(bindAddress, mode)
+            sock.connect(address)
+            transport, _protocol = run_coroutine_sync(
+                self._loop.create_datagram_endpoint(
+                    lambda: asyncio_proto,
+                    sock=sock,
+                ),
+                loop=self._loop,
+            )
+        except OSError as e:
+            sock.close()
+            raise error.CannotListenError(str, 0, e)  # type: ignore[no-untyped-call]
+
+        assert isinstance(transport, asyncio.DatagramTransport)
+
+        unix_port = UNIXDatagramListeningPort(transport, protocol, address, mode)
+        protocol.makeConnection(unix_port)  # type: ignore[arg-type]
+        return unix_port
 
     # ------------------------------------------------------------------
     # IReactorThreads

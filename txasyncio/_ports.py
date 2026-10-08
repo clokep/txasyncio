@@ -4,7 +4,7 @@ import struct
 import sys
 
 from twisted.internet._multicast import _maybeResolve
-from twisted.internet.address import IPv4Address, IPv6Address
+from twisted.internet.address import IPv4Address, IPv6Address, UNIXAddress
 from twisted.internet.defer import Deferred
 from twisted.internet.error import MulticastJoinError
 from twisted.internet.interfaces import (
@@ -13,8 +13,10 @@ from twisted.internet.interfaces import (
     IMulticastTransport,
     IReactorCore,
     IUDPTransport,
+    IUNIXDatagramTransport,
 )
 from twisted.internet.protocol import (
+    ConnectedDatagramProtocol,
     DatagramProtocol,
     ServerFactory,
 )
@@ -264,3 +266,50 @@ class MulticastListeningPort:
                 raise MulticastJoinError(addr, interface, *e.args) from e
 
         return Deferred.fromCoroutine(impl())
+
+
+@implementer(IListeningPort, IUNIXDatagramTransport)
+class UNIXDatagramListeningPort:
+    """Wraps an asyncio datagram transport on a UNIX socket as an IListeningPort."""
+
+    def __init__(
+        self,
+        transport: asyncio.DatagramTransport,
+        protocol: DatagramProtocol | ConnectedDatagramProtocol,
+        address: str,
+        mode: int,
+    ) -> None:
+        self._transport = transport
+        self._protocol = protocol
+        self._address = address
+        self._mode = mode
+        self.connected = True
+
+    def startListening(self) -> None:
+        self._protocol.makeConnection(self)  # type: ignore[arg-type]
+
+    def stopListening(self) -> Deferred[None] | None:
+        self.connected = False
+        self._transport.close()
+        return None
+
+    def getHost(self) -> UNIXAddress:
+        return UNIXAddress(self._address)
+
+    def write(self, datagram: bytes, addr: str | None = None) -> None:
+        if addr is not None:
+            self._transport.sendto(datagram, addr)
+        else:
+            self._transport.sendto(datagram)
+
+    def connect(self, host: str, port: int) -> None:
+        raise NotImplementedError("connect is not supported on datagram UNIX ports")
+
+    def setBroadcastAllowed(self, enabled: bool) -> None:
+        pass
+
+    def getBroadcastAllowed(self) -> bool:
+        return False
+
+    def loseConnection(self) -> None:
+        self.stopListening()
