@@ -45,6 +45,10 @@ from twisted.internet.base import (  # type: ignore[attr-defined]
     _ThreePhaseEvent,
 )
 from twisted.internet.defer import Deferred
+from twisted.internet.error import (
+    UnsupportedAddressFamily,
+    UnsupportedSocketType,
+)
 from twisted.internet.interfaces import (
     IAddress,
     IConnector,
@@ -59,6 +63,7 @@ from twisted.internet.interfaces import (
     IReactorPluggableNameResolver,
     IReactorPluggableResolver,
     IReactorProcess,
+    IReactorSocket,
     IReactorTCP,
     IReactorThreads,
     IReactorTime,
@@ -80,7 +85,7 @@ from twisted.python.threadpool import ThreadPool
 from zope.interface import implementer
 
 from txasyncio._connectors import TCPConnector, UNIXConnector
-from txasyncio._helpers import _extract_port
+from txasyncio._helpers import _address_from_sockaddr, _extract_port
 from txasyncio._ports import (
     ListeningPort,
     MulticastListeningPort,
@@ -90,6 +95,7 @@ from txasyncio._ports import (
 from txasyncio._protocols import (
     AsyncioConnectedDatagramProtocol,
     AsyncioDatagramProtocol,
+    AsyncioProtocol,
     create_protocol_factory,
 )
 from txasyncio._transports import AsyncioProcessTransport
@@ -171,6 +177,7 @@ def _inFilesystemNamespace(path: str) -> bool:
     IReactorUNIXDatagram,
     IReactorUDP,
     IReactorThreads,
+    IReactorSocket,
     IReactorPluggableNameResolver,
     IReactorPluggableResolver,
 )
@@ -829,6 +836,134 @@ class AsyncioReactor:
         )
         twisted_protocol.makeConnection(mc_port)
         return mc_port
+
+    # ------------------------------------------------------------------
+    # IReactorSocket
+    # ------------------------------------------------------------------
+
+    def adoptStreamPort(
+        self,
+        fileDescriptor: int,
+        addressFamily: socket.AddressFamily,
+        factory: ServerFactory,
+    ) -> IListeningPort:
+        supported_families = {socket.AF_INET, socket.AF_INET6}
+        if hasattr(socket, "AF_UNIX"):
+            supported_families.add(socket.AF_UNIX)
+        if addressFamily not in supported_families:
+            raise UnsupportedAddressFamily(addressFamily)
+
+        porthandle = socket.fromfd(fileDescriptor, addressFamily, socket.SOCK_STREAM)
+        try:
+            sockname = porthandle.getsockname()
+        except OSError:
+            raise UnsupportedSocketType(addressFamily, socket.SOCK_STREAM)
+
+        if addressFamily == socket.AF_UNIX:
+            twisted_address: IAddress = UNIXAddress(sockname)
+
+            server = run_coroutine_sync(
+                self._loop.create_unix_server(
+                    create_protocol_factory(factory, twisted_address),
+                    sock=porthandle,
+                ),
+                loop=self._loop,
+            )
+        elif addressFamily in (socket.AF_INET, socket.AF_INET6):
+            twisted_address = _address_from_sockaddr(sockname, "TCP", sockname[0])
+
+            server = run_coroutine_sync(
+                self._loop.create_server(
+                    create_protocol_factory(factory, twisted_address),
+                    sock=porthandle,
+                ),
+                loop=self._loop,
+            )
+        else:
+            raise UnsupportedAddressFamily(addressFamily)
+
+        return ListeningPort(server, twisted_address, factory)
+
+    def adoptStreamConnection(
+        self,
+        fileDescriptor: int,
+        addressFamily: socket.AddressFamily,
+        factory: ServerFactory,
+    ) -> None:
+        supported_families = {socket.AF_INET, socket.AF_INET6}
+        if hasattr(socket, "AF_UNIX"):
+            supported_families.add(socket.AF_UNIX)
+        if addressFamily not in supported_families:
+            raise UnsupportedAddressFamily(addressFamily)
+
+        sock = socket.fromfd(fileDescriptor, addressFamily, socket.SOCK_STREAM)
+        try:
+            peer = sock.getpeername()
+        except OSError:
+            raise UnsupportedSocketType(addressFamily, socket.SOCK_STREAM)
+
+        if addressFamily in (socket.AF_INET, socket.AF_INET6):
+            twisted_address: IAddress = _address_from_sockaddr(peer, "TCP", peer[0])
+        elif addressFamily == socket.AF_UNIX:
+            twisted_address = UNIXAddress(peer)
+        else:
+            raise UnsupportedAddressFamily(addressFamily)
+
+        twisted_protocol = factory.buildProtocol(twisted_address)
+        if twisted_protocol is None:
+            sock.close()
+            return
+
+        def protocol_factory() -> AsyncioProtocol:
+            return AsyncioProtocol(twisted_protocol)
+
+        if addressFamily == socket.AF_UNIX:
+            run_coroutine_sync(
+                self._loop.create_unix_connection(
+                    protocol_factory,
+                    sock=sock,
+                ),
+                loop=self._loop,
+            )
+        else:
+            run_coroutine_sync(
+                self._loop.create_connection(
+                    protocol_factory,
+                    sock=sock,
+                ),
+                loop=self._loop,
+            )
+
+    def adoptDatagramPort(
+        self,
+        fileDescriptor: int,
+        addressFamily: socket.AddressFamily,
+        protocol: DatagramProtocol,
+        maxPacketSize: int = 8192,
+    ) -> IListeningPort:
+        if addressFamily not in (socket.AF_INET, socket.AF_INET6):
+            raise UnsupportedAddressFamily(addressFamily)
+
+        skt = socket.fromfd(fileDescriptor, addressFamily, socket.SOCK_DGRAM)
+        try:
+            sockname = skt.getsockname()
+        except OSError:
+            raise UnsupportedSocketType(addressFamily, socket.SOCK_DGRAM)
+
+        asyncio_proto = AsyncioDatagramProtocol(protocol)
+        transport, _protocol = run_coroutine_sync(
+            self._loop.create_datagram_endpoint(
+                lambda: asyncio_proto,
+                sock=skt,
+            ),
+            loop=self._loop,
+        )
+        assert isinstance(transport, asyncio.DatagramTransport)
+
+        interface = sockname[0] if addressFamily == socket.AF_INET else ""
+        udp_port = UDPListeningPort(transport, protocol, sockname[1], interface)
+        protocol.makeConnection(udp_port)
+        return udp_port
 
     # ------------------------------------------------------------------
     # IReactorUNIXDatagram

@@ -5,6 +5,7 @@ connector lifecycle, and error path tests.
 """
 
 import asyncio
+import errno
 import socket
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -13,9 +14,13 @@ import pytest
 from twisted.internet import error
 from twisted.internet.address import IPv4Address, IPv6Address
 from twisted.internet.endpoints import HostnameEndpoint
+from twisted.internet.error import UnsupportedAddressFamily
 from twisted.internet.interfaces import (
+    IListeningPort,
     IProducer,
+    IReactorSocket,
     IReactorTCP,
+    IUDPTransport,
 )
 from twisted.internet.protocol import (
     ClientFactory,
@@ -34,6 +39,106 @@ from txasyncio.asyncioreactor import AsyncioReactor
 class TestInterfaceCompliance:
     def test_provides_itcp(self, reactor: AsyncioReactor) -> None:
         assert IReactorTCP.providedBy(reactor)
+
+    def test_provides_isocket(self, reactor: AsyncioReactor) -> None:
+        assert IReactorSocket.providedBy(reactor)
+
+
+class TestReactorSocket:
+    def test_adoptStreamPort_basic(self, reactor: AsyncioReactor) -> None:
+        port_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        port_sock.bind(("127.0.0.1", 0))
+        port_sock.listen(1)
+        port_sock.setblocking(False)
+        try:
+            port = reactor.adoptStreamPort(
+                port_sock.fileno(), port_sock.family, ServerFactory()
+            )
+            assert IListeningPort.providedBy(port)
+            port.stopListening()
+        finally:
+            port_sock.close()
+
+    def test_adoptStreamPort_invalid_fd(self, reactor: AsyncioReactor) -> None:
+        with pytest.raises(socket.error):
+            reactor.adoptStreamPort(-1, socket.AF_INET, ServerFactory())
+
+    def test_adoptStreamPort_unsupported_family(self, reactor: AsyncioReactor) -> None:
+        port_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        port_sock.bind(("127.0.0.1", 0))
+        port_sock.listen(1)
+        port_sock.setblocking(False)
+        try:
+            with pytest.raises(UnsupportedAddressFamily):
+                reactor.adoptStreamPort(
+                    port_sock.fileno(),
+                    cast(socket.AddressFamily, 2**16 + 7),
+                    ServerFactory(),
+                )
+        finally:
+            port_sock.close()
+
+    def test_adoptStreamConnection_unsupported_family(
+        self, reactor: AsyncioReactor
+    ) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            with pytest.raises(UnsupportedAddressFamily):
+                reactor.adoptStreamConnection(
+                    sock.fileno(),
+                    cast(socket.AddressFamily, 2**16 + 7),
+                    ServerFactory(),
+                )
+        finally:
+            sock.close()
+
+    def test_adoptDatagramPort_basic(self, reactor: AsyncioReactor) -> None:
+        port_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        port_sock.bind(("127.0.0.1", 0))
+        port_sock.setblocking(False)
+        try:
+            port = reactor.adoptDatagramPort(
+                port_sock.fileno(), port_sock.family, DatagramProtocol()
+            )
+            assert IListeningPort.providedBy(port)
+            assert IUDPTransport.providedBy(port)
+            port.stopListening()
+        finally:
+            port_sock.close()
+
+    def test_adoptDatagramPort_invalid_fd(self, reactor: AsyncioReactor) -> None:
+        with pytest.raises(socket.error):
+            reactor.adoptDatagramPort(-1, socket.AF_INET, DatagramProtocol())
+
+    def test_adoptDatagramPort_unsupported_family(
+        self, reactor: AsyncioReactor
+    ) -> None:
+        port_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        port_sock.bind(("127.0.0.1", 0))
+        port_sock.setblocking(False)
+        try:
+            with pytest.raises(UnsupportedAddressFamily):
+                reactor.adoptDatagramPort(
+                    port_sock.fileno(),
+                    cast(socket.AddressFamily, 2**16 + 7),
+                    DatagramProtocol(),
+                )
+        finally:
+            port_sock.close()
+
+    def test_adoptDatagramPort_stopOnlyCloses(self, reactor: AsyncioReactor) -> None:
+        port_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        port_sock.bind(("127.0.0.1", 0))
+        port_sock.setblocking(False)
+        try:
+            port = reactor.adoptDatagramPort(
+                port_sock.fileno(), port_sock.family, DatagramProtocol()
+            )
+            port.stopListening()
+            exc = pytest.raises(socket.error, port_sock.recvfrom, 1)
+            assert exc.value.args[0] == errno.EAGAIN
+        finally:
+            port_sock.close()
 
 
 class TestCannotListenError:
