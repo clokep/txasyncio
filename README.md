@@ -20,7 +20,7 @@ Twisted-compatible interface.
 | IReactorProcess | ⚠️ Partial | Some parameters are not supported |
 | IReactorSocket | ❌ Not implemented | |
 | IReactorSSL | ❌ Not implemented | |
-| IReactorTCP | ❌ Not implemented | |
+| IReactorTCP | ⚠️ Partial | `bindAddress` has edge cases |
 | IReactorThreads | ✅ Full | Via ThreadPool (`callInThread`/`callFromThread`) |
 | IReactorTime | ✅ Full | |
 | IReactorUDP | ❌ Not implemented | |

@@ -1,17 +1,24 @@
 import asyncio
 import signal
+import socket
 from collections.abc import Iterable
 
 from twisted.internet import error
+from twisted.internet.address import IPv4Address, IPv6Address
 from twisted.internet.interfaces import (
     IAddress,
+    IConsumer,
     IProcessProtocol,
     IProcessTransport,
     IProducer,
+    IPushProducer,
     IReactorCore,
+    ITransport,
 )
 from twisted.python.failure import Failure
 from zope.interface import implementer
+
+from txasyncio._helpers import _address_from_sockaddr
 
 
 @implementer(IProcessTransport)
@@ -182,3 +189,147 @@ class AsyncioProcessTransport:
 
     def unregisterProducer(self) -> None:
         pass
+
+
+@implementer(ITransport, IConsumer, IPushProducer)
+class AsyncioTransport:
+    """Wraps an asyncio transport as a Twisted transport.
+
+    Implements `IConsumer` and `IPushProducer` because Twisted protocols call
+    these methods directly on the transport object:
+
+    - `twisted.web._newclient.TransportProxyProducer` calls `pauseProducing()`
+      after receiving all HTTP headers to apply TCP backpressure while the
+      application processes the response body.
+    - `twisted.web.http.HTTPChannel` calls `registerProducer()` for streaming
+      write flow control.
+    """
+
+    def __init__(
+        self,
+        transport: asyncio.BaseTransport,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        self._transport = transport
+        self._producer: IProducer | None = None
+        self._streamingProducer = False
+        self._loop = loop
+
+    def write(self, data: bytes) -> None:
+        self._transport.write(data)  # type: ignore[attr-defined]
+        # Non-streaming (pull) producers (e.g., twisted.protocols.basic.FileSender)
+        # expect resumeProducing() to be called after each write to request the
+        # next chunk.  Schedule the call asynchronously to avoid reentrancy /
+        # stack overflow when the producer calls write() from resumeProducing().
+        if self._producer is not None and not self._streamingProducer:
+            (self._loop or asyncio.get_event_loop()).call_soon(
+                self._producer.resumeProducing  # type: ignore[attr-defined]
+            )
+
+    def writeSequence(self, data: Iterable[bytes]) -> None:
+        for chunk in data:
+            self._transport.write(chunk)  # type: ignore[attr-defined]
+
+    def loseConnection(self) -> None:
+        self.disconnecting = True
+        self._transport.close()
+
+    def getPeer(self) -> IPv4Address | IPv6Address:
+        return _address_from_sockaddr(self._transport.get_extra_info("peername"), "TCP")
+
+    def getHost(self) -> IPv4Address | IPv6Address:
+        return _address_from_sockaddr(self._transport.get_extra_info("sockname"), "TCP")
+
+    # IConsumer
+    def registerProducer(self, producer: IProducer, streaming: bool) -> None:
+        """Register a producer for write flow control.
+
+        Called by Twisted protocols (e.g., ``HTTPChannel.connectionMade``) to
+        register for streaming write backpressure.  When the asyncio write
+        buffer fills, ``ProtocolWrapper.pause_writing`` delegates to the
+        registered producer's ``pauseProducing``.
+        """
+        if self._producer is not None:
+            raise RuntimeError("Cannot register producer")
+        self._producer = producer
+        self._streamingProducer = streaming
+        if not streaming:
+            producer.resumeProducing()  # type: ignore[attr-defined]
+
+    def unregisterProducer(self) -> None:
+        """Unregister the current producer."""
+        self._producer = None
+
+    # IPushProducer
+    def pauseProducing(self) -> None:
+        """Pause asyncio reading to apply TCP backpressure.
+
+        Called by ``TransportProxyProducer`` in Twisted's HTTP client
+        (``_newclient.py``) after all headers are received, preventing body
+        bytes from arriving before the application is ready.
+        """
+        if isinstance(self._transport, asyncio.ReadTransport):
+            self._transport.pause_reading()
+
+    def resumeProducing(self) -> None:
+        """Resume asyncio reading.
+
+        Called when the application is ready to receive more data.
+        """
+        if isinstance(self._transport, asyncio.ReadTransport):
+            self._transport.resume_reading()
+
+    def stopProducing(self) -> None:
+        """Stop the registered producer and clear it.
+
+        Called by ``ProtocolWrapper.connection_lost`` when the connection closes.
+        """
+        if self._producer is not None:
+            self._producer.stopProducing()
+        self._producer = None
+
+    # Not part of any Twisted interface — internal to this library.
+    # Called by ProtocolWrapper to delegate asyncio write-flow-control
+    # (pause_writing / resume_writing) to the registered producer.
+
+    def pauseProducer(self) -> None:
+        if self._producer is not None:
+            self._producer.pauseProducing()  # type: ignore[attr-defined]
+
+    def resumeProducer(self) -> None:
+        if self._producer is not None:
+            self._producer.resumeProducing()  # type: ignore[attr-defined]
+
+    # ITCPTransport
+    def abortConnection(self) -> None:
+        self.stopProducing()
+        self.disconnecting = True
+        self._transport.close()
+
+    def loseWriteConnection(self) -> None:
+        self._transport.close()
+
+    def getTcpNoDelay(self) -> bool:
+        sock = self._transport.get_extra_info("socket")
+        if sock is not None:
+            return bool(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+        return False
+
+    def setTcpNoDelay(self, enabled: bool) -> None:
+        sock = self._transport.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, enabled)
+
+    def getTcpKeepAlive(self) -> bool:
+        sock = self._transport.get_extra_info("socket")
+        if sock is not None:
+            return bool(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
+        return False
+
+    def setTcpKeepAlive(self, enabled: bool) -> None:
+        sock = self._transport.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, enabled)
+
+    # This isn't on the interface
+    disconnecting = False

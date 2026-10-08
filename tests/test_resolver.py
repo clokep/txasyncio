@@ -3,19 +3,23 @@
 These interfaces are closely related and tested together as specified.
 """
 
+from typing import cast
 from unittest.mock import MagicMock
 
 from twisted.internet import defer
 from twisted.internet._resolver import GAIResolver
+from twisted.internet.address import IPv4Address
 from twisted.internet.base import (  # type: ignore[attr-defined]
     _ComplexResolverSimplifier,
     _SimpleResolverComplexifier,
 )
 from twisted.internet.defer import Deferred
+from twisted.internet.endpoints import HostnameEndpoint
 from twisted.internet.interfaces import (
     IReactorPluggableNameResolver,
     IReactorPluggableResolver,
 )
+from twisted.internet.protocol import ClientFactory, Protocol, ServerFactory
 
 from txasyncio.asyncioreactor import AsyncioReactor
 
@@ -152,3 +156,106 @@ class TestPluggableResolver:
         reactor.callWhenRunning(start)
         reactor.run(installSignalHandlers=False)
         assert results == ["::1"]
+
+
+class TestHostnameEndpoint:
+    """HostnameEndpoint integration tests."""
+
+    def test_connect_ip_literal(self, reactor: AsyncioReactor) -> None:
+        server_connected: list[bool] = []
+        server_data: list[bytes] = []
+        client_data: list[bytes] = []
+
+        class ServerProto(Protocol):
+            def connectionMade(self) -> None:
+                server_connected.append(True)
+
+            def dataReceived(self, data: bytes) -> None:
+                server_data.append(data)
+                assert self.transport is not None
+                self.transport.write(b"pong")
+                self.transport.loseConnection()
+
+        class ClientProto(Protocol):
+            def connectionMade(self) -> None:
+                assert self.transport is not None
+                self.transport.write(b"ping")
+
+            def dataReceived(self, data: bytes) -> None:
+                client_data.append(data)
+                reactor.crash()
+
+        pf = ServerFactory()
+        pf.protocol = ServerProto
+        port = reactor.listenTCP(0, pf, interface="127.0.0.1")
+
+        def start() -> None:
+            cf = ClientFactory()
+            cf.protocol = ClientProto
+            endpoint = HostnameEndpoint(
+                reactor, "127.0.0.1", cast(IPv4Address, port.getHost()).port
+            )
+            endpoint.connect(cf)
+
+        reactor.callWhenRunning(start)
+        reactor.run(installSignalHandlers=False)
+        port.stopListening()
+
+        assert len(server_connected) == 1
+        assert server_data == [b"ping"]
+        assert client_data == [b"pong"]
+
+    def test_connect_hostname(self, reactor: AsyncioReactor) -> None:
+        server_connected: list[bool] = []
+        client_data: list[bytes] = []
+
+        class ServerProto(Protocol):
+            def connectionMade(self) -> None:
+                server_connected.append(True)
+
+            def dataReceived(self, data: bytes) -> None:
+                assert self.transport is not None
+                self.transport.write(b"pong")
+                self.transport.loseConnection()
+
+        class ClientProto(Protocol):
+            def connectionMade(self) -> None:
+                assert self.transport is not None
+                self.transport.write(b"ping")
+
+            def dataReceived(self, data: bytes) -> None:
+                client_data.append(data)
+                reactor.crash()
+
+        pf = ServerFactory()
+        pf.protocol = ServerProto
+        port = reactor.listenTCP(0, pf, interface="")
+
+        def start() -> None:
+            cf = ClientFactory()
+            cf.protocol = ClientProto
+            endpoint = HostnameEndpoint(
+                reactor, "localhost", cast(IPv4Address, port.getHost()).port
+            )
+            endpoint.connect(cf)
+
+        reactor.callWhenRunning(start)
+        reactor.run(installSignalHandlers=False)
+        port.stopListening()
+
+        assert len(server_connected) == 1
+        assert client_data == [b"pong"]
+
+    def test_connect_uses_installed_resolver(self, reactor: AsyncioReactor) -> None:
+        mock_resolver = MagicMock()
+        reactor.installNameResolver(mock_resolver)
+
+        endpoint = HostnameEndpoint(reactor, "example.com", 80)
+        cf = ClientFactory()
+        cf.protocol = Protocol
+        endpoint.connect(cf)
+
+        mock_resolver.resolveHostName.assert_called_once()
+        args, _ = mock_resolver.resolveHostName.call_args
+        _receiver, hostname = args[0], args[1]
+        assert hostname == "example.com"
