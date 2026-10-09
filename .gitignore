@@ -221,3 +221,6 @@ __marimo__/
 
 # pyenv
 .python-version
+
+# Twisted plugin cache
+twisted/plugins/dropin.cache

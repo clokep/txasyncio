@@ -43,7 +43,7 @@ warn_return_any = true
 no_implicit_reexport = true
 strict_equality = true
 plugins = ["mypy_zope.plugin"]
-files = ["txasyncio/", "_scripts/", "tests/"]
+files = ["txasyncio/", "_scripts/", "tests/", "twisted/"]
 
 [tool.ruff]
 target-version = "py311"
