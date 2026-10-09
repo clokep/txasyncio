@@ -34,12 +34,13 @@ from heapq import heapify, heappop, heappush
 from types import FrameType
 from typing import Any, AnyStr, TypeVar
 
-from twisted.internet import abstract, defer, error
+from twisted.internet import abstract, defer, error, main
 from twisted.internet._resolver import GAIResolver
 from twisted.internet.address import IPv4Address, IPv6Address, UNIXAddress
 from twisted.internet.base import (  # type: ignore[attr-defined]
     BlockingResolver,
     DelayedCall,
+    _callWithLogger,
     _ComplexResolverSimplifier,
     _SimpleResolverComplexifier,
     _ThreePhaseEvent,
@@ -83,6 +84,7 @@ from twisted.internet.protocol import (
     ServerFactory,
 )
 from twisted.internet.ssl import ClientContextFactory
+from twisted.python.failure import Failure
 from twisted.python.runtime import seconds as runtimeSeconds
 from twisted.python.threadpool import ThreadPool
 from zope.interface import implementer
@@ -1272,3 +1274,18 @@ class AsyncioReactor:
                 twisted_address = IPv4Address("TCP", interface, actual_port)
 
         return ListeningPort(server, twisted_address, factory)
+
+    # _uninstallHandler is not declared in IReactorCore, but the reactor tests
+    # assume it exists, see src/twisted/internet/test/reactormixins.py.
+    _uninstallHandler = _signals_uninstall
+
+    # disconnectAll is not declared in IReactorFDSet, but the reactor tests
+    # assume it exists, see src/twisted/internet/test/reactormixins.py.
+    def disconnectAll(self) -> None:
+        """Disconnect every reader and writer in the system."""
+        for reader in self.removeAll():
+            _callWithLogger(  # type: ignore[no-untyped-call]
+                reader,
+                reader.connectionLost,
+                Failure(main.CONNECTION_LOST),  # type: ignore[no-untyped-call]
+            )

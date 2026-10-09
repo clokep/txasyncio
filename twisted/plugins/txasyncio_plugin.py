@@ -49,5 +49,15 @@ class AsyncioReactorInstaller:
         installReactor(AsyncioReactor(event_loop))  # type: ignore[no-untyped-call]
         print(f"Installing {self.shortName} reactor...")
 
+        # This is janky and only matters for tests.
+        try:
+            from twisted.internet.test.reactormixins import ReactorBuilder
+
+            # Note: Trial expects the format "module_path.ReactorClass"
+            # Our reactor is in txasyncio.asyncioreactor module
+            ReactorBuilder._reactors.append("txasyncio.asyncioreactor.AsyncioReactor")
+        except ImportError as e:
+            print("Unable to patch ReactorBuilder:", e)
+
 
 txasyncio = AsyncioReactorInstaller()

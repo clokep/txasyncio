@@ -224,3 +224,6 @@ __marimo__/
 
 # Twisted plugin cache
 twisted/plugins/dropin.cache
+
+# trial scratch directory
+_trial_temp*/

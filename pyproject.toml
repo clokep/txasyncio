@@ -20,10 +20,11 @@ dev = [
     "mypy-zope>=1.0,<1.1",
     "types-pyOpenSSL>=24.1.0",
     "pytest>=9.0,<10.0",
+    "pyhamcrest"
 ]
 
 [tool.setuptools.packages.find]
-where = ["."]
+where = ["txasyncio", "."]
 
 [tool.mypy]
 python_version = "3.11"
