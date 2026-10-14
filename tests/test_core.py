@@ -7,7 +7,7 @@ import threading
 from typing import Any
 
 import pytest
-from twisted.internet import defer
+from twisted.internet import defer, error
 from twisted.internet.interfaces import (
     IReactorCore,
     IReactorFDSet,
@@ -110,7 +110,10 @@ class TestReactorCore:
         assert reactor.running is False
 
     def test_stop_when_not_running(self, reactor: AsyncioReactor) -> None:
-        reactor.stop()
+        # Matches Twisted's ReactorBase: stopping a reactor that was never
+        # started raises (and ReactorNotRunning is a RuntimeError subclass).
+        with pytest.raises(error.ReactorNotRunning):
+            reactor.stop()
 
     def test_callWhenRunning(self, reactor: AsyncioReactor) -> None:
         called = []

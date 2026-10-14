@@ -215,6 +215,7 @@ class AsyncioReactor:
         # Register core lifecycle triggers (mirrors ReactorBase.__init__)
         self.addSystemEventTrigger("during", "startup", self._reallyStartRunning)
         self.addSystemEventTrigger("during", "shutdown", self.crash)
+        self.addSystemEventTrigger("during", "shutdown", self.disconnectAll)
 
         # IReactorTime – delayed call management
         self._pendingTimedCalls: list[DelayedCall] = []
@@ -424,13 +425,19 @@ class AsyncioReactor:
     # ------------------------------------------------------------------
 
     def run(self, installSignalHandlers: bool = True) -> None:
+        # Refuse reentrant or restarted reactors instead of nesting asyncio's
+        # run_forever() (which blocks and breaks the caller's expectations).
+        if self._started:
+            raise error.ReactorAlreadyRunning()
+        if self._startedBefore:
+            raise error.ReactorNotRestartable()
+
         self._started = True
         self._stopped = False
+        # Signal handlers are installed in _reallyStartRunning, in the "during"
+        # startup phase.
         self._installSignalHandlers = installSignalHandlers
         asyncio.set_event_loop(self._loop)
-
-        if installSignalHandlers:
-            self._signals_install()
 
         self.fireSystemEvent("startup")
 
@@ -472,6 +479,8 @@ class AsyncioReactor:
         self.callFromThread(self.stop)
 
     def stop(self) -> None:
+        if not self._started:
+            raise error.ReactorNotRunning()
         if self._stopped:
             return  # Already stopping/stopped
         self._stopped = True
@@ -569,6 +578,8 @@ class AsyncioReactor:
 
     def _reallyStartRunning(self) -> None:
         self.running = True
+        if self._installSignalHandlers:
+            self._signals_install()
 
     def resolve(
         self, name: str, timeout: Sequence[int] = (1, 3, 11, 45)
