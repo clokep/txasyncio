@@ -115,6 +115,48 @@ T = TypeVar("T")
 # ---------------------------------------------------------------------------
 
 
+def _run_coroutine_on_running_loop(
+    coroutine: Coroutine[Any, Any, T],
+    loop: asyncio.AbstractEventLoop,
+    timeout: float,
+) -> T:
+    """Run *coroutine* on *loop* from a callback on *loop*'s own thread.
+
+    ``loop`` is already running in the current thread, so it cannot be blocked
+    while waiting for the coroutine (that would deadlock the loop that has to
+    schedule the coroutine).  Instead the loop is pumped re-entrantly until the
+    coroutine's task completes.  A timer bounds the wait so that a coroutine
+    which never completes cannot hang the caller forever.
+    """
+    task = loop.create_task(coroutine)
+    run_once = getattr(loop, "_run_once", None)
+    if run_once is None:  # pragma: no cover - exotic loop without _run_once
+        # No way to pump this loop; fall back to the (potentially deadlocking)
+        # thread-safe scheduling so at least the timeout applies.
+        return asyncio.run_coroutine_threadsafe(coroutine, loop).result(timeout=timeout)
+
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+
+    handle = loop.call_later(timeout, _on_timeout)
+    try:
+        while not task.done() and not timed_out:
+            run_once()
+    except BaseException:
+        task.cancel()
+        raise
+    finally:
+        handle.cancel()
+
+    if not task.done():
+        task.cancel()
+        raise TimeoutError(f"coroutine did not complete within {timeout} seconds")
+    return task.result()
+
+
 def run_coroutine_sync(
     coroutine: Coroutine[Any, Any, T],
     timeout: float = 30,
@@ -128,7 +170,9 @@ def run_coroutine_sync(
     If *loop* is provided and no loop is currently running, the coroutine is
     run on that loop (prevents cross-loop issues on Python 3.14+).
     When the loop IS running, the coroutine is scheduled on it via
-    ``run_coroutine_threadsafe``.
+    ``run_coroutine_threadsafe`` -- except when we are already on that loop's
+    own thread, in which case the loop is pumped re-entrantly (blocking the
+    loop thread on ``run_coroutine_threadsafe`` would deadlock it).
     """
 
     try:
@@ -139,9 +183,7 @@ def run_coroutine_sync(
         return asyncio.run(coroutine)
 
     if loop is not None and loop is current_loop and current_loop.is_running():
-        return asyncio.run_coroutine_threadsafe(coroutine, current_loop).result(
-            timeout=timeout
-        )
+        return _run_coroutine_on_running_loop(coroutine, current_loop, timeout)
 
     if threading.current_thread() is threading.main_thread():
         if not current_loop.is_running():
