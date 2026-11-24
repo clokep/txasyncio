@@ -685,6 +685,8 @@ class AsyncioReactor:
                         ),
                         loop=self._loop,
                     )
+                except TimeoutError:
+                    raise
                 except OSError as e:
                     raise error.CannotListenError(interface, port, e)  # type: ignore[no-untyped-call]
                 except Exception:
@@ -704,6 +706,8 @@ class AsyncioReactor:
                     self._loop.create_server(protocol_factory, sock=sock),
                     loop=self._loop,
                 )
+            except TimeoutError:
+                raise
             except OSError as e:
                 raise error.CannotListenError(interface, port, e)  # type: ignore[no-untyped-call]
             except Exception:
@@ -723,6 +727,8 @@ class AsyncioReactor:
                     ),
                     loop=self._loop,
                 )
+            except TimeoutError:
+                raise
             except OSError as e:
                 raise error.CannotListenError(interface, port, e)  # type: ignore[no-untyped-call]
             except Exception:
@@ -783,6 +789,8 @@ class AsyncioReactor:
                 ),
                 loop=self._loop,
             )
+        except TimeoutError:
+            raise
         except OSError as e:
             raise error.CannotListenError(str, 0, e)  # type: ignore[no-untyped-call]
         except Exception:
@@ -1051,6 +1059,9 @@ class AsyncioReactor:
                 ),
                 loop=self._loop,
             )
+        except TimeoutError:
+            sock.close()
+            raise
         except OSError as e:
             sock.close()
             raise error.CannotListenError(str, 0, e)  # type: ignore[no-untyped-call]
@@ -1084,6 +1095,9 @@ class AsyncioReactor:
                 ),
                 loop=self._loop,
             )
+        except TimeoutError:
+            sock.close()
+            raise
         except OSError as e:
             sock.close()
             raise error.CannotListenError(str, 0, e)  # type: ignore[no-untyped-call]
@@ -1275,6 +1289,8 @@ class AsyncioReactor:
                         ),
                         loop=self._loop,
                     )
+                except TimeoutError:
+                    raise
                 except OSError as e:
                     raise error.CannotListenError(interface, port, e)  # type: ignore[no-untyped-call]
                 except Exception:
@@ -1298,6 +1314,8 @@ class AsyncioReactor:
                     ),
                     loop=self._loop,
                 )
+            except TimeoutError:
+                raise
             except OSError as e:
                 raise error.CannotListenError(interface, port, e)  # type: ignore[no-untyped-call]
             except Exception:
@@ -1318,6 +1336,8 @@ class AsyncioReactor:
                     ),
                     loop=self._loop,
                 )
+            except TimeoutError:
+                raise
             except OSError as e:
                 raise error.CannotListenError(interface, port, e)  # type: ignore[no-untyped-call]
             except Exception:

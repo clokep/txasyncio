@@ -207,6 +207,28 @@ class TestCannotListenError:
         with pytest.raises(RuntimeError, match="Something else"):
             reactor.listenTCP(0, MagicMock())
 
+    def test_listenTCP_timeout_propagates(
+        self, reactor: AsyncioReactor, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _raise(coroutine: Any, *args: Any, **kwargs: Any) -> Any:
+            coroutine.close()
+            raise TimeoutError("coroutine timed out")
+
+        monkeypatch.setattr("txasyncio.asyncioreactor.run_coroutine_sync", _raise)
+        with pytest.raises(TimeoutError, match="coroutine timed out"):
+            reactor.listenTCP(0, ServerFactory())
+
+    def test_listenUNIX_timeout_propagates(
+        self, reactor: AsyncioReactor, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        def _raise(coroutine: Any, *args: Any, **kwargs: Any) -> Any:
+            coroutine.close()
+            raise TimeoutError("coroutine timed out")
+
+        monkeypatch.setattr("txasyncio.asyncioreactor.run_coroutine_sync", _raise)
+        with pytest.raises(TimeoutError, match="coroutine timed out"):
+            reactor.listenUNIX(str(tmp_path / "timeout.sock"), ServerFactory())
+
 
 class TestFlowControl:
     def test_registerProducer_sets_producer(self) -> None:
