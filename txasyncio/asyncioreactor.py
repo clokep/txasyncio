@@ -92,10 +92,10 @@ from zope.interface import implementer
 from txasyncio._connectors import SSLConnector, TCPConnector, UNIXConnector
 from txasyncio._helpers import _address_from_sockaddr, _extract_port
 from txasyncio._ports import (
-    ListeningPort,
     MulticastListeningPort,
     UDPListeningPort,
     UNIXDatagramListeningPort,
+    _listen,
 )
 from txasyncio._protocols import (
     AsyncioConnectedDatagramProtocol,
@@ -691,7 +691,7 @@ class AsyncioReactor:
                     raise
                 actual_port = _extract_port(server)
                 twisted_address = IPv6Address("TCP", interface, actual_port)
-                return ListeningPort(server, twisted_address, factory)
+                return _listen(server, twisted_address, factory, self._loop)
 
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.setblocking(False)
@@ -734,7 +734,7 @@ class AsyncioReactor:
             else:
                 twisted_address = IPv4Address("TCP", interface, actual_port)
 
-        return ListeningPort(server, twisted_address, factory)
+        return _listen(server, twisted_address, factory, self._loop)
 
     def connectTCP(  # type: ignore[override]
         self,
@@ -788,7 +788,7 @@ class AsyncioReactor:
         except Exception:
             raise
 
-        return ListeningPort(server, twisted_address, factory)
+        return _listen(server, twisted_address, factory, self._loop, portType="UNIX")
 
     def connectUNIX(
         self,
@@ -836,7 +836,7 @@ class AsyncioReactor:
                 udp_port = UDPListeningPort(
                     transport, twisted_protocol, port, interface
                 )
-                twisted_protocol.makeConnection(udp_port)
+                udp_port.startListening()
                 return udp_port
 
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -856,7 +856,7 @@ class AsyncioReactor:
         assert isinstance(transport, asyncio.DatagramTransport)
 
         udp_port = UDPListeningPort(transport, twisted_protocol, port, interface)
-        twisted_protocol.makeConnection(udp_port)
+        udp_port.startListening()
         return udp_port
 
     # ------------------------------------------------------------------
@@ -895,7 +895,7 @@ class AsyncioReactor:
         mc_port = MulticastListeningPort(
             transport, twisted_protocol, port, interface, self, sock
         )
-        twisted_protocol.makeConnection(mc_port)
+        mc_port.startListening()
         return mc_port
 
     # ------------------------------------------------------------------
@@ -943,7 +943,8 @@ class AsyncioReactor:
         else:
             raise UnsupportedAddressFamily(addressFamily)
 
-        return ListeningPort(server, twisted_address, factory)
+        port_type = "UNIX" if addressFamily == socket.AF_UNIX else "TCP"
+        return _listen(server, twisted_address, factory, self._loop, portType=port_type)
 
     def adoptStreamConnection(
         self,
@@ -1023,7 +1024,7 @@ class AsyncioReactor:
 
         interface = sockname[0] if addressFamily == socket.AF_INET else ""
         udp_port = UDPListeningPort(transport, protocol, sockname[1], interface)
-        protocol.makeConnection(udp_port)
+        udp_port.startListening()
         return udp_port
 
     # ------------------------------------------------------------------
@@ -1057,7 +1058,7 @@ class AsyncioReactor:
         assert isinstance(transport, asyncio.DatagramTransport)
 
         unix_port = UNIXDatagramListeningPort(transport, protocol, address, mode)
-        protocol.makeConnection(unix_port)  # type: ignore[arg-type]
+        unix_port.startListening()
         return unix_port
 
     def connectUNIXDatagram(  # type: ignore[override]
@@ -1090,7 +1091,7 @@ class AsyncioReactor:
         assert isinstance(transport, asyncio.DatagramTransport)
 
         unix_port = UNIXDatagramListeningPort(transport, protocol, address, mode)
-        protocol.makeConnection(unix_port)  # type: ignore[arg-type]
+        unix_port.startListening()
         return unix_port
 
     # ------------------------------------------------------------------
@@ -1280,7 +1281,9 @@ class AsyncioReactor:
                     raise
                 actual_port = _extract_port(server)
                 twisted_address = IPv6Address("TCP", interface, actual_port)
-                return ListeningPort(server, twisted_address, factory)
+                return _listen(
+                    server, twisted_address, factory, self._loop, portType="TLS"
+                )
 
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.setblocking(False)
@@ -1326,7 +1329,7 @@ class AsyncioReactor:
             else:
                 twisted_address = IPv4Address("TCP", interface, actual_port)
 
-        return ListeningPort(server, twisted_address, factory)
+        return _listen(server, twisted_address, factory, self._loop, portType="TLS")
 
     # _uninstallHandler is not declared in IReactorCore, but the reactor tests
     # assume it exists, see src/twisted/internet/test/reactormixins.py.

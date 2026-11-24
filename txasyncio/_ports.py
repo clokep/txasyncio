@@ -1,8 +1,12 @@
 import asyncio
+import os
 import socket
 import struct
 import sys
+from collections.abc import Iterable
+from typing import cast
 
+from twisted.internet import defer
 from twisted.internet._multicast import _maybeResolve
 from twisted.internet.address import IPv4Address, IPv6Address, UNIXAddress
 from twisted.internet.defer import Deferred
@@ -10,6 +14,7 @@ from twisted.internet.error import MulticastJoinError
 from twisted.internet.interfaces import (
     IAddress,
     IListeningPort,
+    ILoggingContext,
     IMulticastTransport,
     IReactorCore,
     IUDPTransport,
@@ -20,9 +25,11 @@ from twisted.internet.protocol import (
     DatagramProtocol,
     ServerFactory,
 )
+from twisted.python import log
 from zope.interface import implementer
 
-from txasyncio._helpers import _address_from_sockaddr
+from txasyncio._helpers import _address_from_sockaddr, _getLogPrefix
+from txasyncio._protocols import AsyncioDatagramProtocol
 
 
 @implementer(IListeningPort)
@@ -34,24 +41,74 @@ class ListeningPort:
         server: asyncio.AbstractServer,
         address: IAddress,
         factory: ServerFactory,
+        loop: asyncio.AbstractEventLoop,
+        portType: str = "TCP",
     ) -> None:
         self._server = server
         self._address = address
         self._factory = factory
+        self._loop = loop
+        self._portType = portType
+        self.connected = True
 
     def startListening(self) -> None:
+        if isinstance(self._address, UNIXAddress):
+            description = repr(_describe_port(self._address))
+        else:
+            description = _describe_port(self._address)
+        prefix = _getLogPrefix(self._factory)
+        if self._portType == "TLS":
+            prefix = f"{prefix} (TLS)"
+        log.msg(f"{prefix} starting on {description}")
         self._factory.doStart()  # type: ignore[no-untyped-call]
 
     def stopListening(self) -> Deferred[None] | None:
+        if not self.connected:
+            return None
+        self.connected = False
         self._server.close()
+        description = _describe_port(self._address)
+        log.msg(f"({self._portType} Port {description} Closed)")
         self._factory.doStop()  # type: ignore[no-untyped-call]
-        return None
+        # ``Server.close()`` closes the listening sockets synchronously, so
+        # listening has already stopped by the time it returns.
+        # ``Server.wait_closed()`` is deliberately not used here: on Python
+        # 3.13+ it also waits for every *accepted* connection to finish, which
+        # makes ``stopListening`` hang until unrelated clients disconnect
+        # (``IListeningPort.stopListening`` only promises that listening has
+        # stopped, not that existing connections are gone).
+        return defer.succeed(None)
 
     def getHost(self) -> IAddress:
         return self._address
 
 
-@implementer(IListeningPort, IUDPTransport)
+def _describe_port(address: IAddress) -> str:
+    """Return the address text used in port start/stop log messages."""
+    if isinstance(address, UNIXAddress):
+        return os.fsdecode(address.name or b"")
+    return str(cast(IPv4Address | IPv6Address, address).port)
+
+
+def _listen(
+    server: asyncio.AbstractServer,
+    address: IAddress,
+    factory: ServerFactory,
+    loop: asyncio.AbstractEventLoop,
+    portType: str = "TCP",
+) -> ListeningPort:
+    """Create a L{ListeningPort} and start listening on it.
+
+    Mirrors Twisted's ``listen*`` implementations, which call
+    ``startListening()`` on the newly created port so that the factory gets
+    started and the standard "starting on" message is logged.
+    """
+    port = ListeningPort(server, address, factory, loop, portType)
+    port.startListening()
+    return port
+
+
+@implementer(IListeningPort, IUDPTransport, ILoggingContext)
 class UDPListeningPort:
     """Wraps an asyncio datagram endpoint as an IListeningPort + IUDPTransport."""
 
@@ -67,11 +124,24 @@ class UDPListeningPort:
         self._port = port
         self._interface = interface
         self.connected = True
+        # asyncio binds port 0 to an ephemeral port; report the real one.
+        sockname = transport.get_extra_info("sockname")
+        if sockname is not None:
+            self._port = int(sockname[1])
+        asyncio_protocol = transport.get_protocol()
+        if isinstance(asyncio_protocol, AsyncioDatagramProtocol):
+            asyncio_protocol.setLogContext(self)
+
+    def logPrefix(self) -> str:
+        return f"{_getLogPrefix(self._protocol)} (UDP)"
 
     def startListening(self) -> None:
+        log.msg(f"{_getLogPrefix(self._protocol)} starting on {self._port}")
         self._protocol.makeConnection(self)
 
     def stopListening(self) -> Deferred[None] | None:
+        if self.connected:
+            log.msg(f"(UDP Port {self._port} Closed)")
         self.connected = False
         self._transport.close()
         return None
@@ -81,12 +151,20 @@ class UDPListeningPort:
             self._transport.get_extra_info("sockname"), "UDP", self._interface or ""
         )
 
+    def __repr__(self) -> str:
+        return f"<{self._protocol.__class__} on {self._port}>"
+
     # IUDPTransport
     def write(self, datagram: bytes, addr: tuple[str, int] | None = None) -> None:
         if addr is not None:
             self._transport.sendto(datagram, addr)
         else:
             self._transport.sendto(datagram)
+
+    def writeSequence(
+        self, datagrams: Iterable[bytes], addr: tuple[str, int] | None = None
+    ) -> None:
+        self.write(b"".join(datagrams), addr)
 
     def connect(self, host: str, port: int) -> None:
         raise NotImplementedError("UDP connect is not supported on asyncio")
@@ -101,7 +179,7 @@ class UDPListeningPort:
         self.stopListening()
 
 
-@implementer(IListeningPort, IMulticastTransport)
+@implementer(IListeningPort, IMulticastTransport, ILoggingContext)
 class MulticastListeningPort:
     """Wraps an asyncio datagram endpoint as an IMulticastTransport + IListeningPort."""
 
@@ -124,10 +202,20 @@ class MulticastListeningPort:
         self._sock = sock
         self.addressFamily: socket.AddressFamily = sock.family
 
+        asyncio_protocol = transport.get_protocol()
+        if isinstance(asyncio_protocol, AsyncioDatagramProtocol):
+            asyncio_protocol.setLogContext(self)
+
+    def logPrefix(self) -> str:
+        return f"{_getLogPrefix(self._protocol)} (UDP)"
+
     def startListening(self) -> None:
+        log.msg(f"{_getLogPrefix(self._protocol)} starting on {self._port}")
         self._protocol.makeConnection(self)
 
     def stopListening(self) -> Deferred[None] | None:
+        if self.connected:
+            log.msg(f"(UDP Port {self._port} Closed)")
         self.connected = False
         self._transport.close()
         return None

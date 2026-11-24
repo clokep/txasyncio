@@ -6,7 +6,9 @@ connector lifecycle, and error path tests.
 
 import asyncio
 import errno
+import os
 import socket
+import tempfile
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -143,6 +145,35 @@ class TestReactorSocket:
             assert exc.value.args[0] == errno.EAGAIN
         finally:
             port_sock.close()
+
+    def test_adoptStreamPort_unix_logs_unix_port_type(
+        self, reactor: AsyncioReactor
+    ) -> None:
+        # macOS caps AF_UNIX paths at 104 bytes, so avoid pytest's long
+        # tmp_path directory.
+        path = os.path.join(
+            tempfile.gettempdir(), f"txasyncio-adopt-{os.getpid()}.sock"
+        )
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(path)
+        sock.listen(1)
+        events: list[dict[str, Any]] = []
+        log.addObserver(events.append)
+        try:
+            port = reactor.adoptStreamPort(
+                sock.fileno(), socket.AF_UNIX, ServerFactory()
+            )
+            port.stopListening()
+        finally:
+            log.removeObserver(events.append)
+            sock.close()
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                # asyncio's server close already removed the socket file.
+                pass
+
+        assert any("(UNIX Port" in str(event.get("message")) for event in events)
 
 
 class TestCannotListenError:
