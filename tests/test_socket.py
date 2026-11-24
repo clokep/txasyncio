@@ -29,6 +29,9 @@ from twisted.internet.protocol import (
     Protocol,
     ServerFactory,
 )
+from twisted.python import context, log
+from twisted.python.log import ILogContext
+from twisted.trial.unittest import TestCase
 from zope.interface import implementer
 
 from txasyncio._connectors import TCPConnector
@@ -267,16 +270,25 @@ class TestFlowControl:
 
     def test_resume_writing_delegates_to_producer(self) -> None:
         mock_transport = MagicMock(spec=asyncio.ReadTransport)
-        at = AsyncioTransport(mock_transport)
-        producer = MagicMock()
-        at.registerProducer(producer, streaming=True)
+        loop = asyncio.new_event_loop()
+        try:
+            at = AsyncioTransport(mock_transport, loop)
+            producer = MagicMock()
+            at.registerProducer(producer, streaming=True)
 
-        mock_twisted_proto = MagicMock()
-        wrapper = AsyncioProtocol(mock_twisted_proto)
-        wrapper._transport = at
+            mock_twisted_proto = MagicMock()
+            wrapper = AsyncioProtocol(mock_twisted_proto)
+            wrapper._transport = at
 
-        wrapper.resume_writing()
-        producer.resumeProducing.assert_called_once()
+            wrapper.resume_writing()
+            # resume_writing() defers the callback so a producer that aborts
+            # the connection here cannot make asyncio schedule connection_lost
+            # twice.
+            producer.resumeProducing.assert_not_called()
+            loop.run_until_complete(asyncio.sleep(0))
+            producer.resumeProducing.assert_called_once()
+        finally:
+            loop.close()
 
     def test_connection_lost_stops_producer(self) -> None:
         mock_transport = MagicMock(spec=asyncio.ReadTransport)
@@ -292,14 +304,24 @@ class TestFlowControl:
         producer.stopProducing.assert_called_once()
         assert at._producer is None
 
-    def test_abortConnection_closes_transport(self) -> None:
-        mock_transport = MagicMock(spec=["close"])
+    def test_abortConnection_aborts_transport(self) -> None:
+        mock_transport = MagicMock(spec=["abort", "close", "get_extra_info"])
+        mock_transport.get_extra_info.return_value = None
         at = AsyncioTransport(mock_transport)
         at.registerProducer(MagicMock(), streaming=True)
         at.abortConnection()
-        mock_transport.close.assert_called_once()
+        mock_transport.abort.assert_called_once()
+        mock_transport.close.assert_not_called()
         assert at.disconnecting is True
         assert at._producer is None
+
+    def test_abortConnection_is_idempotent(self) -> None:
+        mock_transport = MagicMock(spec=["abort", "close", "get_extra_info"])
+        mock_transport.get_extra_info.return_value = None
+        at = AsyncioTransport(mock_transport)
+        at.abortConnection()
+        at.abortConnection()
+        mock_transport.abort.assert_called_once()
 
     def test_loseWriteConnection_closes_transport(self) -> None:
         mock_transport = MagicMock(spec=["close"])
@@ -682,3 +704,105 @@ class TestProducerConsumer:
 
         reactor._loop.run_until_complete(drain())
         assert len(calls) >= 3, f"Expected >=3 resumeProducing calls, got {len(calls)}"
+
+
+class TestWriteDataValidation(TestCase):
+    """write()/writeSequence() must reject non-bytes, like Twisted's own."""
+
+    def test_write_rejects_str(self) -> None:
+        raw = MagicMock()
+        at = AsyncioTransport(raw)
+        with pytest.raises(TypeError, match="Data must be bytes"):
+            at.write("text")  # type: ignore[arg-type]
+        raw.write.assert_not_called()
+
+    def test_writeSequence_validates_before_writing(self) -> None:
+        raw = MagicMock()
+        at = AsyncioTransport(raw)
+        with pytest.raises(TypeError, match="Data must be bytes"):
+            at.writeSequence([b"ok", "text"])  # type: ignore[list-item]
+        # Nothing is written if any element is invalid.
+        raw.write.assert_not_called()
+
+    def test_writeSequence_writes_each_chunk(self) -> None:
+        raw = MagicMock()
+        at = AsyncioTransport(raw)
+        at.writeSequence([b"a", b"b"])
+        assert [c.args[0] for c in raw.write.call_args_list] == [b"a", b"b"]
+
+
+class TestConnectionLostReason(TestCase):
+    """connectionLost() receives Twisted's standard failure reasons."""
+
+    @staticmethod
+    def _make() -> tuple[AsyncioTransport, MagicMock, AsyncioProtocol, MagicMock]:
+        raw = MagicMock()
+        raw.get_extra_info.return_value = None
+        at = AsyncioTransport(raw)
+        protocol = MagicMock()
+        wrapper = AsyncioProtocol(protocol)
+        wrapper._transport = at
+        return at, protocol, wrapper, raw
+
+    @staticmethod
+    def _reason(protocol: MagicMock) -> Any:
+        return protocol.connectionLost.call_args.args[0]
+
+    def test_clean_close_is_connectionDone(self) -> None:
+        _at, protocol, wrapper, _raw = self._make()
+        wrapper.connection_lost(None)
+        assert self._reason(protocol).check(error.ConnectionDone)
+
+    def test_abort_is_connectionAborted(self) -> None:
+        at, protocol, wrapper, raw = self._make()
+        at.abortConnection()
+        raw.abort.assert_called_once()
+        wrapper.connection_lost(None)
+        assert self._reason(protocol).check(error.ConnectionAborted)
+
+    def test_os_error_is_connectionLost(self) -> None:
+        _at, protocol, wrapper, _raw = self._make()
+        wrapper.connection_lost(ConnectionResetError())
+        assert self._reason(protocol).check(error.ConnectionLost)
+
+    def test_connection_lost_only_notified_once(self) -> None:
+        _at, protocol, wrapper, _raw = self._make()
+        wrapper.connection_lost(None)
+        wrapper.connection_lost(None)
+        protocol.connectionLost.assert_called_once()
+
+    def test_dataReceived_exception_is_reported_and_logged(self) -> None:
+        _at, protocol, wrapper, raw = self._make()
+        protocol.dataReceived.side_effect = ZeroDivisionError("boom")
+
+        events: list[dict[str, Any]] = []
+        log.addObserver(events.append)
+        try:
+            wrapper.data_received(b"data")
+        finally:
+            log.removeObserver(events.append)
+
+        assert self._reason(protocol).check(ZeroDivisionError)
+        assert any(event.get("isError") for event in events)
+        raw.abort.assert_called_once()
+        # Protocol callback exceptions are logged via log.err(); trial treats
+        # unflushed logged errors as test failures.
+        self.flushLoggedErrors(ZeroDivisionError)  # type: ignore[no-untyped-call]
+
+    def test_dataReceived_runs_in_protocol_log_context(self) -> None:
+        seen: list[str] = []
+
+        class _LoggingProtocol(Protocol):
+            def logPrefix(self) -> str:
+                return "my-protocol"
+
+            def dataReceived(self, data: bytes) -> None:
+                seen.append(context.get(ILogContext)["system"])  # type: ignore[no-untyped-call]
+
+        wrapper = AsyncioProtocol(_LoggingProtocol())
+        raw = MagicMock()
+        raw.get_extra_info.return_value = None
+        wrapper._transport = AsyncioTransport(raw)
+
+        wrapper.data_received(b"data")
+        assert seen == ["my-protocol"]

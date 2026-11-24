@@ -1,7 +1,9 @@
 import asyncio
 import signal
 import socket
+import struct
 from collections.abc import Iterable
+from typing import TYPE_CHECKING, cast
 
 from twisted.internet import error
 from twisted.internet.address import IPv4Address, IPv6Address
@@ -11,6 +13,7 @@ from twisted.internet.interfaces import (
     IProcessProtocol,
     IProcessTransport,
     IProducer,
+    IProtocol,
     IPushProducer,
     IReactorCore,
     ISSLTransport,
@@ -19,7 +22,10 @@ from twisted.internet.interfaces import (
 from twisted.python.failure import Failure
 from zope.interface import implementer
 
-from txasyncio._helpers import _address_from_sockaddr
+from txasyncio._helpers import _address_from_sockaddr, _dataMustBeBytes, _getLogPrefix
+
+if TYPE_CHECKING:
+    from txasyncio._protocols import AsyncioProtocol
 
 
 @implementer(IProcessTransport)
@@ -210,13 +216,25 @@ class AsyncioTransport:
         self,
         transport: asyncio.BaseTransport,
         loop: asyncio.AbstractEventLoop | None = None,
+        twisted_protocol: IProtocol | None = None,
     ) -> None:
         self._transport = transport
         self._producer: IProducer | None = None
         self._streamingProducer = False
         self._loop = loop
+        self._twisted_protocol = twisted_protocol
+        # Set by AsyncioProtocol so producer callbacks scheduled from
+        # asyncio-context code can be routed through its error handling.
+        self._protocol_wrapper: AsyncioProtocol | None = None
+
+    def logPrefix(self) -> str:
+        """Return the log prefix of the protocol this transport serves."""
+        if self._twisted_protocol is None:
+            return "-"
+        return _getLogPrefix(self._twisted_protocol)
 
     def write(self, data: bytes) -> None:
+        _dataMustBeBytes(data)
         self._transport.write(data)  # type: ignore[attr-defined]
         # Non-streaming (pull) producers (e.g., twisted.protocols.basic.FileSender)
         # expect resumeProducing() to be called after each write to request the
@@ -224,16 +242,42 @@ class AsyncioTransport:
         # stack overflow when the producer calls write() from resumeProducing().
         if self._producer is not None and not self._streamingProducer:
             (self._loop or asyncio.get_event_loop()).call_soon(
-                self._producer.resumeProducing  # type: ignore[attr-defined]
+                self._resume_pull_producer
             )
 
+    def _resume_pull_producer(self) -> None:
+        """Ask a non-streaming producer for its next chunk of data."""
+        wrapper = self._protocol_wrapper
+        if wrapper is not None:
+            wrapper._call_protocol(self.resumeProducer)
+        else:
+            self.resumeProducer()
+
     def writeSequence(self, data: Iterable[bytes]) -> None:
-        for chunk in data:
+        chunks = list(data)
+        # Like twisted.internet.abstract.FileDescriptor.writeSequence, validate
+        # every element before writing anything so a bad element cannot result
+        # in a partial write.
+        for chunk in chunks:
+            _dataMustBeBytes(chunk)
+        for chunk in chunks:
             self._transport.write(chunk)  # type: ignore[attr-defined]
 
     def loseConnection(self) -> None:
+        if self._aborting:
+            return
         self.disconnecting = True
         self._transport.close()
+
+    def startReading(self) -> None:
+        """Allow the transport to receive data (see L{ITCPTransport})."""
+        if isinstance(self._transport, asyncio.ReadTransport):
+            self._transport.resume_reading()
+
+    def stopReading(self) -> None:
+        """Stop the transport from receiving data (see L{ITCPTransport})."""
+        if isinstance(self._transport, asyncio.ReadTransport):
+            self._transport.pause_reading()
 
     def getPeer(self) -> IPv4Address | IPv6Address:
         return _address_from_sockaddr(self._transport.get_extra_info("peername"), "TCP")
@@ -303,9 +347,25 @@ class AsyncioTransport:
 
     # ITCPTransport
     def abortConnection(self) -> None:
+        if self.disconnecting or self._aborting:
+            return
+        self._aborting = True
         self.stopProducing()
         self.disconnecting = True
-        self._transport.close()
+        # Force a TCP reset instead of an orderly FIN, like
+        # twisted.internet.tcp._SocketCloser._closeSocket does for aborts, so
+        # the peer observes ConnectionLost rather than ConnectionDone.
+        sock = self._transport.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+            except OSError:
+                pass
+        # Unlike close(), abort() drops any buffered data, matching the
+        # semantics of twisted.internet.tcp._AbortingMixin.abortConnection.
+        cast(asyncio.WriteTransport, self._transport).abort()
 
     def loseWriteConnection(self) -> None:
         self._transport.close()
@@ -334,6 +394,9 @@ class AsyncioTransport:
 
     # This isn't on the interface
     disconnecting = False
+    # Set by abortConnection(); used to report ConnectionAborted as the
+    # connectionLost() reason, like twisted.internet.tcp._AbortingMixin.
+    _aborting = False
 
 
 @implementer(ISSLTransport)

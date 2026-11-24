@@ -3,6 +3,33 @@ import socket
 from typing import Literal
 
 from twisted.internet.address import IPv4Address, IPv6Address
+from twisted.internet.interfaces import ILoggingContext
+
+# ---------------------------------------------------------------------------
+# Logging and validation helpers
+# ---------------------------------------------------------------------------
+
+
+def _getLogPrefix(applicationObject: object) -> str:
+    """Determine the log prefix for C{applicationObject}.
+
+    Mirrors L{twisted.internet.abstract._LogOwner._getLogPrefix}: objects
+    providing L{ILoggingContext} choose their own prefix, everything else is
+    described by its class name.
+    """
+    if ILoggingContext.providedBy(applicationObject):
+        return str(applicationObject.logPrefix())
+    return type(applicationObject).__name__
+
+
+def _dataMustBeBytes(obj: object) -> None:
+    """Raise L{TypeError} unless C{obj} is L{bytes}.
+
+    Mirrors L{twisted.internet.abstract._dataMustBeBytes}.
+    """
+    if not isinstance(obj, bytes):
+        raise TypeError("Data must be bytes")
+
 
 # ---------------------------------------------------------------------------
 # Address helpers
