@@ -9,7 +9,7 @@ description = "Asyncio wrapper for twisted"
 readme = "README.md"
 requires-python = ">=3.11,<3.16"
 dependencies = [
-    "Twisted>=22.0",
+    "Twisted[tls]>=24.11",
     "PyOpenSSL>=26.3.0",
 ]
 
