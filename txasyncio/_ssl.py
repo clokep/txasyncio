@@ -4,6 +4,7 @@ SSL context resolution
 
 import _ssl as _ssl_mod
 import ctypes
+import ctypes.util
 import os
 import ssl as _ssl_stdlib
 import sys
@@ -119,6 +120,67 @@ def _resolveClientSSLContext(
     return stdlib_ctx
 
 
+def _load_libssl() -> ctypes.CDLL:
+    """Load a handle to the already-loaded libssl.
+
+    Uses C{RTLD_NOLOAD} to avoid loading a second OpenSSL instance (which
+    could cause symbol/version mismatches).  Python's C{_ssl} extension is
+    linked against the same libssl as pyOpenSSL/cryptography, but its file
+    path is not always exposed (e.g. some venv/build layouts).
+    """
+
+    rtld_noload = getattr(os, "RTLD_NOLOAD", 0x10 if sys.platform == "darwin" else 0x4)
+
+    candidates: list[object] = []
+    ssl_file = getattr(_ssl_mod, "__file__", None)
+    if ssl_file:
+        candidates.append(ssl_file)
+    spec = getattr(_ssl_mod, "__spec__", None)
+    origin = getattr(spec, "origin", None) if spec is not None else None
+    if origin and origin not in candidates:
+        candidates.append(origin)
+
+    # Prefer the process-global symbol table (no new load) when available.
+    candidates.append(None)
+
+    found = ctypes.util.find_library("ssl")
+    if found and found not in candidates:
+        # On macOS this may return a nonexistent /usr/lib/libssl.dylib path;
+        # attempting to load it is harmless here because we only try candidates.
+        candidates.append(found)
+
+    for name in (
+        "libssl.so.3",
+        "libssl.so.1.1",
+        "libssl.so",
+        "libssl.3.dylib",
+        "libssl.1.1.dylib",
+    ):
+        if name not in candidates:
+            candidates.append(name)
+
+    last_error: Exception | None = None
+    for candidate in candidates:
+        try:
+            lib = (
+                ctypes.CDLL(candidate, mode=rtld_noload)
+                if candidate is not None
+                else ctypes.CDLL(None)
+            )
+            # Ensure the symbol we need is present before accepting this handle.
+            _ = lib.SSL_CTX_get0_privatekey
+        except (OSError, AttributeError) as e:
+            last_error = e
+            continue
+        return lib
+
+    raise RuntimeError(
+        "Could not locate an already-loaded libssl providing SSL_CTX_get0_privatekey. "
+        "This is required to extract a private key from a pyOpenSSL context; "
+        "pass an ssl.SSLContext directly instead."
+    ) from last_error
+
+
 def _extract_private_key_pem(ssl_ctx: IOpenSSLContextFactory) -> bytes:
     """Extract the private key PEM from an OpenSSL SSL_CTX pointer.
 
@@ -127,13 +189,7 @@ def _extract_private_key_pem(ssl_ctx: IOpenSSLContextFactory) -> bytes:
     C{RTLD_NOLOAD} to avoid loading a second OpenSSL instance).
     """
 
-    # RTLD_NOLOAD returns a handle to an already-loaded library
-    # without re-loading it.  On macOS this avoids the deadlock caused
-    # by ctypes.util.find_library("ssl") returning the nonexistent
-    # /usr/lib/libssl.dylib.  Python's _ssl extension links against
-    # the same libssl that pyOpenSSL/cryptography uses.
-    RTLD_NOLOAD = 0x10 if sys.platform == "darwin" else 2
-    ssl_lib = ctypes.CDLL(_ssl_mod.__file__, mode=RTLD_NOLOAD)
+    ssl_lib = _load_libssl()
     ssl_lib.SSL_CTX_get0_privatekey.restype = ctypes.c_void_p
     ssl_lib.SSL_CTX_get0_privatekey.argtypes = [ctypes.c_void_p]
 

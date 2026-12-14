@@ -103,6 +103,26 @@ class TestReactorSSL:
         with pytest.raises(TypeError, match="Cannot convert"):
             _resolveServerSSLContext(_FakeFactory())
 
+    @pytest.mark.filterwarnings("error::DeprecationWarning")
+    def test_resolveServerSSLContext_missing_ssl_file(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """_ssl.__file__ may be absent in some Python builds (e.g. Bookworm venv)."""
+        import txasyncio._ssl as sslmod
+
+        monkeypatch.delattr(sslmod._ssl_mod, "__file__", raising=False)
+        monkeypatch.setattr(sslmod._ssl_mod, "__spec__", None, raising=False)
+
+        cert, key = _self_signed_certificate()
+        ssl_ctx = SSL.Context(SSL.TLS_SERVER_METHOD)
+        ssl_ctx.use_certificate(cert)  # type: ignore[arg-type]
+        ssl_ctx.use_privatekey(key)  # type: ignore[arg-type]
+        context_factory = MagicMock()
+        context_factory.getContext.return_value = ssl_ctx
+
+        stdlib_ctx = _resolveServerSSLContext(context_factory)
+        assert isinstance(stdlib_ctx, ssl.SSLContext)
+
 
 # --- Client SSL Context Resolution Tests (from relapse's test_asyncioreactor.py) ---
 
