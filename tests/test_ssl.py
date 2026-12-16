@@ -117,10 +117,28 @@ class TestReactorSSL:
         ssl_ctx = SSL.Context(SSL.TLS_SERVER_METHOD)
         ssl_ctx.use_certificate(cert)  # type: ignore[arg-type]
         ssl_ctx.use_privatekey(key)  # type: ignore[arg-type]
-        context_factory = MagicMock()
-        context_factory.getContext.return_value = ssl_ctx
+        context_factory = SimpleNamespace(getContext=lambda: ssl_ctx)
 
-        stdlib_ctx = _resolveServerSSLContext(context_factory)
+        stdlib_ctx = _resolveServerSSLContext(context_factory)  # type: ignore[arg-type]
+        assert isinstance(stdlib_ctx, ssl.SSLContext)
+
+    @pytest.mark.filterwarnings("error::DeprecationWarning")
+    def test_resolveServerSSLContext_missing_ssl_file_with_factory_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Factory-exposed private key avoids SSL_CTX extraction when needed."""
+        import txasyncio._ssl as sslmod
+
+        monkeypatch.delattr(sslmod._ssl_mod, "__file__", raising=False)
+        monkeypatch.setattr(sslmod._ssl_mod, "__spec__", None, raising=False)
+
+        cert, key = _self_signed_certificate()
+        ssl_ctx = SSL.Context(SSL.TLS_SERVER_METHOD)
+        ssl_ctx.use_certificate(cert)  # type: ignore[arg-type]
+        ssl_ctx.use_privatekey(key)  # type: ignore[arg-type]
+        context_factory = SimpleNamespace(getContext=lambda: ssl_ctx, privateKey=key)
+
+        stdlib_ctx = _resolveServerSSLContext(context_factory)  # type: ignore[arg-type]
         assert isinstance(stdlib_ctx, ssl.SSLContext)
 
 
