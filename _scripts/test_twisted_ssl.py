@@ -4,24 +4,28 @@ Starts an SSL server and verifies connectSSL can connect to it.
 """
 
 import os
-import ssl
 import tempfile
+from typing import cast
 
+from twisted.internet.address import IPv4Address
+from twisted.internet.interfaces import IOpenSSLContextFactory
 from twisted.internet.main import installReactor
 from twisted.web.iweb import IRequest
 
 from txasyncio.asyncioreactor import AsyncioReactor
 
-installReactor(AsyncioReactor())  # type: ignore[no-untyped-call]
+reactor = AsyncioReactor()
+installReactor(reactor)  # type: ignore[no-untyped-call]
 
 import traceback
 import warnings
 
 from OpenSSL import SSL, crypto
-from twisted.internet import reactor
 from twisted.internet.protocol import ClientFactory, Protocol
+from twisted.internet.ssl import ClientContextFactory
 from twisted.web.resource import Resource
 from twisted.web.server import Site
+from zope.interface import implementer
 
 
 def _generate_self_signed_cert() -> tuple[str, str]:
@@ -68,27 +72,23 @@ def main() -> None:
         pyopenssl_ctx.use_certificate_chain_file(cert_path)
         pyopenssl_ctx.use_privatekey_file(key_path)
 
+        @implementer(IOpenSSLContextFactory)
         class _ContextFactory:
             def getContext(self) -> SSL.Context:
                 return pyopenssl_ctx
 
-        port = reactor.listenSSL(0, factory, _ContextFactory())  # type: ignore[attr-defined]
-        addr = port.getHost()
+        port = reactor.listenSSL(0, factory, _ContextFactory())
+        addr = cast(IPv4Address, port.getHost())
         print(f"Test 1 PASS: pyOpenSSL Context listening on port {addr.port}")
         port.stopListening()
 
         # --- Test 2: connectSSL to local server ---
-        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        server_ctx.load_cert_chain(cert_path, key_path)
-
-        port2 = reactor.listenSSL(0, factory, server_ctx)  # type: ignore[attr-defined]
-        addr2 = port2.getHost()
+        port2 = reactor.listenSSL(0, factory, _ContextFactory())
+        addr2 = cast(IPv4Address, port2.getHost())
         print(f"  Server on port {addr2.port}")
 
         def _do_connectSSL() -> None:
-            client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            client_ctx.check_hostname = False
-            client_ctx.verify_mode = ssl.CERT_NONE
+            client_ctx_factory = ClientContextFactory()
 
             class _ClientProtocol(Protocol):
                 def connectionMade(self) -> None:
@@ -107,11 +107,11 @@ def main() -> None:
             class _ClientFactory(ClientFactory):
                 protocol = _ClientProtocol
 
-            connector = reactor.connectSSL(  # type: ignore[attr-defined]
+            connector = reactor.connectSSL(
                 "127.0.0.1",
                 addr2.port,
                 _ClientFactory(),
-                client_ctx,
+                client_ctx_factory,
             )
             print(f"  connectSSL returned {type(connector).__name__}")
 

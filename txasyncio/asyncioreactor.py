@@ -742,7 +742,7 @@ class AsyncioReactor:
 
         return _listen(server, twisted_address, factory, self._loop)
 
-    def connectTCP(  # type: ignore[override]
+    def connectTCP(
         self,
         host: str,
         port: int,
@@ -1227,7 +1227,7 @@ class AsyncioReactor:
     # IReactorSSL
     # ------------------------------------------------------------------
 
-    def connectSSL(  # type: ignore[override]
+    def connectSSL(
         self,
         host: str,
         port: int,
@@ -1252,7 +1252,7 @@ class AsyncioReactor:
         connector.connect()
         return connector
 
-    def listenSSL(  # type: ignore[override]
+    def listenSSL(
         self,
         port: int,
         factory: ServerFactory,

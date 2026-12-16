@@ -7,10 +7,10 @@ from twisted.internet.main import installReactor
 
 from txasyncio.asyncioreactor import AsyncioReactor
 
-installReactor(AsyncioReactor())  # type: ignore[no-untyped-call]
+reactor = AsyncioReactor()
+installReactor(reactor)  # type: ignore[no-untyped-call]
 
 import txredisapi as redis
-from twisted.internet import reactor
 
 
 def main() -> None:

@@ -1,5 +1,6 @@
 """Tests for IReactorSSL."""
 
+import _ssl as _ssl_mod
 import asyncio
 import datetime
 import os
@@ -108,10 +109,8 @@ class TestReactorSSL:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """_ssl.__file__ may be absent in some Python builds (e.g. Bookworm venv)."""
-        import txasyncio._ssl as sslmod
-
-        monkeypatch.delattr(sslmod._ssl_mod, "__file__", raising=False)
-        monkeypatch.setattr(sslmod._ssl_mod, "__spec__", None, raising=False)
+        monkeypatch.delattr(_ssl_mod, "__file__", raising=False)
+        monkeypatch.setattr(_ssl_mod, "__spec__", None, raising=False)
 
         cert, key = _self_signed_certificate()
         ssl_ctx = SSL.Context(SSL.TLS_SERVER_METHOD)
@@ -127,10 +126,8 @@ class TestReactorSSL:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Factory-exposed private key avoids SSL_CTX extraction when needed."""
-        import txasyncio._ssl as sslmod
-
-        monkeypatch.delattr(sslmod._ssl_mod, "__file__", raising=False)
-        monkeypatch.setattr(sslmod._ssl_mod, "__spec__", None, raising=False)
+        monkeypatch.delattr(_ssl_mod, "__file__", raising=False)
+        monkeypatch.setattr(_ssl_mod, "__spec__", None, raising=False)
 
         cert, key = _self_signed_certificate()
         ssl_ctx = SSL.Context(SSL.TLS_SERVER_METHOD)

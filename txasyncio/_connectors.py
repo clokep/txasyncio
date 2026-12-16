@@ -57,7 +57,7 @@ class AsyncioConnector(abc.ABC, Generic[A]):
     def connect(self) -> None:
         self._connecting = True
         self._factory.doStart()  # type: ignore[no-untyped-call]
-        self._factory.startedConnecting(self)
+        self._factory.startedConnecting(self)  # type: ignore[no-untyped-call]
 
         coro = self._create_connection(
             create_protocol_factory(self._factory, self._address, self.protocol_class)

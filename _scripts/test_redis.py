@@ -9,9 +9,10 @@ from twisted.python.failure import Failure
 
 from txasyncio.asyncioreactor import AsyncioReactor
 
-installReactor(AsyncioReactor())  # type: ignore[no-untyped-call]
+reactor = AsyncioReactor()
+installReactor(reactor)  # type: ignore[no-untyped-call]
 
-from twisted.internet import defer, reactor
+from twisted.internet import defer
 
 
 async def do_redis() -> None:

@@ -9,15 +9,15 @@ from twisted.web.iweb import IResponse
 
 from txasyncio.asyncioreactor import AsyncioReactor
 
-installReactor(AsyncioReactor())  # type: ignore[no-untyped-call]
+reactor = AsyncioReactor()
+installReactor(reactor)  # type: ignore[no-untyped-call]
 
-from twisted.internet import reactor
 from twisted.web.client import Agent, readBody
 
 
 def main() -> None:
     agent = Agent(reactor)  # type: ignore[no-untyped-call]
-    d = agent.request(b"GET", b"http://httpbin.org/ip")
+    d = agent.request(b"GET", b"http://httpbin.org/ip")  # type: ignore[no-untyped-call]
 
     def _response(response: IResponse) -> Deferred[bytes]:
         print(f"Status: {response.code}")
@@ -32,7 +32,7 @@ def main() -> None:
         reactor.stop()
 
     d.addCallback(_response)
-    d.addCallback(_body)  # type: ignore[call-overload]
+    d.addCallback(_body)
     d.addErrback(_fail)
 
 
