@@ -140,7 +140,7 @@ def _private_key_pem_from_factory(
     if isinstance(private_key, _pyopenssl_crypto.PKey):
         try:
             converted = private_key.to_cryptography_key()
-        except Exception:
+        except (_pyopenssl_crypto.Error, TypeError, ValueError):
             return None
         if not isinstance(
             converted,
@@ -174,7 +174,7 @@ def _private_key_pem_from_factory(
             serialization.PrivateFormat.TraditionalOpenSSL,
             serialization.NoEncryption(),
         )
-    except Exception:
+    except (TypeError, ValueError):
         return None
 
 
