@@ -19,7 +19,7 @@ Twisted-compatible interface.
 | IReactorPluggableResolver | ⚠️ Partial | The name resolver is unused by asyncio |
 | IReactorProcess | ⚠️ Partial | Some parameters are not supported |
 | IReactorSocket | ✅ Full | |
-| IReactorSSL | ⚠️ Partial | client cert auth not supported |
+| IReactorSSL | ⚠️ Partial | best-effort context conversion; see SSL caveats |
 | IReactorTCP | ⚠️ Partial | `bindAddress` has edge cases |
 | IReactorThreads | ✅ Full | Via ThreadPool (`callInThread`/`callFromThread`) |
 | IReactorTime | ✅ Full | |
@@ -76,6 +76,30 @@ def main_entry():
 if __name__ == "__main__":
     main_entry()
 ```
+
+## SSL/TLS caveats
+
+`listenSSL` and `connectSSL` translate Twisted `IOpenSSLContextFactory`
+instances into stdlib `ssl.SSLContext` objects for asyncio.
+
+The factory must expose its certificate material as either
+`certificateFileName`/`privateKeyFileName` or `certificate`/`privateKey`.
+Twisted's `DefaultOpenSSLContextFactory` and `CertificateOptions` do this;
+custom factories need to expose the same attributes. `extraCertChain` is
+included when present.
+
+Other settings are converted on a best-effort basis. CA certs (`caCerts`),
+explicit ciphers (`acceptableCiphers`), ALPN protocols, TLS version bounds,
+and DH parameters are copied when the factory exposes them. Settings with no
+stdlib equivalent — verification depth, `trustRoot` verification callbacks,
+session/ticket flags, and `fixBrokenPeers` — are ignored.
+
+If peer verification is enabled but the factory does not expose CA certs as
+`caCerts`, conversion fails with `TypeError` rather than silently producing a
+context that cannot verify anything. In particular, `CertificateOptions`
+configured with `trustRoot` alone is not supported: expose the same trust
+anchors as `caCerts` instead. Hostname checking is not configured by pyOpenSSL
+factories and is left disabled.
 
 ## Testing
 
